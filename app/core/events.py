@@ -8,6 +8,7 @@ from time import perf_counter_ns
 class EventKind(str, Enum):
     HIT = "hit"
     CHANGE = "change"
+    MISS = "miss"
     UNKNOWN = "unknown"
 
 
@@ -80,3 +81,11 @@ def simulate(code: int) -> InputEvent:
     if code not in SEGMENTS and code != CHANGE_CODE:
         raise ValueError("Unsupported simulated segment")
     return decode_notification(bytes((0xA2, 0x03, code, 0, 0)), source="simulator")
+
+
+def manual_event(kind: EventKind) -> InputEvent:
+    """Time of the button press, never a measured impact time."""
+    if kind not in (EventKind.MISS, EventKind.CHANGE):
+        raise ValueError("Unsupported manual action")
+    clock = perf_counter_ns()
+    return InputEvent(kind, "manual", b"", datetime.now(timezone.utc), clock)

@@ -22,23 +22,24 @@ from PySide6.QtWidgets import (
 from app.bluetooth.controller import BluetoothController
 from app.core.diagnostics import DiagnosticTracker
 from app.core.events import CHANGE_CODE, EventKind, InputEvent, SEGMENTS, simulate
+from .round_panel import RoundPanel
 
 
 STYLESHEET = """
-QMainWindow, QWidget#root { background: #10171d; color: #e7eef2; }
+QMainWindow, QDialog, QWidget#root { background: #10171d; color: #e7eef2; }
 QWidget { font-family: "Segoe UI", "Yu Gothic UI", sans-serif; font-size: 14px; }
-QLabel { color: #e7eef2; }
+QLabel, QCheckBox { color: #e7eef2; }
 QLabel[muted="true"] { color: #a8b8c4; }
 QFrame#panel { background: #19232b; border: 1px solid #2b3c47; border-radius: 12px; }
 QLabel#brand { color: #eff9f8; font-size: 29px; font-weight: 700; }
-QLabel#hit { color: #76e0cb; font-size: 64px; font-weight: 700; }
-QLabel#points { color: #eff9f8; font-size: 36px; font-weight: 650; }
-QLabel#metric { color: #eff9f8; font-size: 25px; font-weight: 650; }
+QLabel#dart { color: #9af3d9; background: #20363a; border-radius: 6px; padding: 8px 2px; font-size: 17px; font-weight: 650; }
+QLabel#hit { color: #76e0cb; font-size: 36px; font-weight: 700; }
+QLabel#points { color: #eff9f8; font-size: 25px; font-weight: 650; }
 QLabel#sectionTitle { color: #eff9f8; font-size: 17px; font-weight: 650; }
 QLabel#status { background: #273843; color: #e7eef2; padding: 8px 13px; border-radius: 7px; }
 QLabel#status[connected="true"] { background: #20423c; color: #9af3d9; }
 QLabel#error { color: #ffb7a1; }
-QPushButton, QComboBox {
+QPushButton, QComboBox, QDoubleSpinBox {
     background: #263743; border: 1px solid #415661; border-radius: 7px;
     padding: 6px 11px; color: #edf5f5;
 }
@@ -186,7 +187,7 @@ class MainWindow(QMainWindow):
             self.sim_buttons.append(control)
             quick.addWidget(control, index // 2, index % 2)
         sim_layout.addLayout(quick)
-        self.sim_change = button("チェンジ")
+        self.sim_change = button("チェンジ通知を模擬")
         sim_layout.addWidget(self.sim_change)
         side.addWidget(sim)
 
@@ -200,36 +201,34 @@ class MainWindow(QMainWindow):
         main.setSpacing(12)
         content.addLayout(main, 1)
 
+        self.rounds = RoundPanel(self._settings)
+        main.addWidget(self.rounds)
         live = panel()
         live_layout = QVBoxLayout(live)
-        live_layout.setContentsMargins(18, 16, 18, 16)
-        live_layout.setSpacing(8)
+        live_layout.setContentsMargins(16, 10, 16, 10)
         live_top = QHBoxLayout()
-        live_top.addWidget(label("最後の命中" , object_name="sectionTitle"))
+        live_top.addWidget(label("直近の受信（ロック中も表示）", object_name="sectionTitle"))
         live_top.addStretch()
         self.source = label("—", muted=True)
         live_top.addWidget(self.source)
         live_layout.addLayout(live_top)
+        received = QHBoxLayout()
         self.hit = label("—", object_name="hit")
-        self.hit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.hit.setMinimumHeight(102)
-        live_layout.addWidget(self.hit, 1)
         self.points = label("— 点", object_name="points")
-        self.points.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        live_layout.addWidget(self.points)
-        point_hint = label("テスト得点（ブルは両方50点）", muted=True)
-        point_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        live_layout.addWidget(point_hint)
+        received.addWidget(self.hit)
+        received.addStretch()
+        received.addWidget(self.points)
+        live_layout.addLayout(received)
         metrics = QHBoxLayout()
-        for caption, attr in (("認識した命中数", "count"), ("直前の命中から", "interval")):
-            self_metric = QVBoxLayout()
-            self_metric.addWidget(label(caption, muted=True))
-            value = label("0" if attr == "count" else "— 秒", object_name="metric")
-            setattr(self, attr, value)
-            self_metric.addWidget(value)
-            metrics.addLayout(self_metric, 1)
+        self.count = label("0")
+        self.interval = label("— 秒")
+        metrics.addWidget(label("命中通知数", muted=True))
+        metrics.addWidget(self.count)
+        metrics.addStretch()
+        metrics.addWidget(label("直前の命中通知から", muted=True))
+        metrics.addWidget(self.interval)
         live_layout.addLayout(metrics)
-        main.addWidget(live, 1)
+        main.addWidget(live)
 
         history = panel()
         history_layout = QVBoxLayout(history)
@@ -252,13 +251,15 @@ class MainWindow(QMainWindow):
         h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         history_layout.addWidget(self.log, 1)
         main.addWidget(history, 1)
-        outer.addWidget(label("接続検証版 · ゲーム・3投管理・履歴保存は次の実装。間隔は受信時刻に基づきます。", muted=True))
+        outer.addWidget(label("非公式 • 診断得点は両ブル50点。投球・受信履歴は終了時に消えます。", muted=True))
 
     def _bind(self):
         c = self._controller
         self.scan.clicked.connect(self._scan)
         self.connect_button.clicked.connect(self._connect_selected)
-        self.disconnect_button.clicked.connect(c.disconnect)
+        self.disconnect_button.clicked.connect(self._disconnect)
+        self.rounds.manual_input.connect(self._on_event)
+        self.rounds.timing_reset.connect(self._reset_interval)
         self.devices.currentIndexChanged.connect(self._refresh_controls)
         self.sim_hit.clicked.connect(lambda: self._simulate(self.segment_choice.currentData()))
         self.sim_change.clicked.connect(lambda: self._simulate(CHANGE_CODE))
@@ -298,11 +299,25 @@ class MainWindow(QMainWindow):
         self.connection_note.setText(f"{len(devices)}台の機器を検出しました" if devices else "機器が見つかりません。Bluetoothとボードの電源を確認してください。")
         self._refresh_controls()
 
-    @Slot(str, str)
-    def _on_status(self, state, detail):
-        self._state = state
+    def _reset_interval(self):
         self._tracker.reset_timing()
         self.interval.setText("— 秒")
+
+    def _disconnect(self):
+        # Freeze the countdown immediately, including while Bleak is closing.
+        self.rounds.engine.disconnect()
+        self.rounds.refresh()
+        self._controller.disconnect()
+
+    @Slot(str, str)
+    def _on_status(self, state, detail):
+        if state == "disconnected" and self._state == "connected":
+            self.rounds.engine.disconnect()
+        elif state == "connected":
+            self.rounds.engine.reconnect()
+        self.rounds.refresh()
+        self._state = state
+        self._reset_interval()
         self.status.setText({"connected": "接続済み", "connecting": "接続中", "disconnected": "未接続"}.get(state, state))
         self.status.setProperty("connected", state == "connected")
         self.status.style().unpolish(self.status)
@@ -321,6 +336,10 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_error(self, error):
+        if self._state == "connected" and self.rounds.engine.disconnected:
+            # Disconnect failed and the provider still reports an active link.
+            self.rounds.engine.reconnect()
+            self.rounds.refresh()
         self.error_label.setText(error)
         self.connection_note.setText("操作に失敗しました。再試行できます。")
 
@@ -340,8 +359,14 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_event(self, event: InputEvent):
+        previous_number = self.rounds.engine.number
+        source_ready = event.source != "ble" or self._state == "connected"
+        outcome = self.rounds.engine.accept(event, source_ready=source_ready)
+        self.rounds.refresh()
+        if previous_number != self.rounds.engine.number:
+            self._reset_interval()
         reading = self._tracker.accept(event)
-        source_text = "Bluetooth" if event.source == "ble" else "テスト"
+        source_text = {"ble": "Bluetooth", "manual": "手動"}.get(event.source, "テスト")
         self.source.setText(source_text)
         self.count.setText(str(reading.hits))
         self.interval.setText("— 秒" if reading.interval_seconds is None else f"{reading.interval_seconds:.3f} 秒")
@@ -353,10 +378,17 @@ class MainWindow(QMainWindow):
             content = "CHANGE"
             self.hit.setText("CHANGE")
             self.points.setText("— 点")
+        elif event.kind == EventKind.MISS:
+            content = "MISS"
+            self.hit.setText(content)
+            self.points.setText("0 点")
         else:
             content = event.reason or "未知の通知"
             self.hit.setText("不明")
             self.points.setText("— 点")
+        if outcome not in ("記録", "進行"):
+            content += f"（{outcome}）"
+            self.source.setText(f"{source_text} • {outcome}")
         if self.log.rowCount() >= 150:
             self.log.removeRow(0)
         row = self.log.rowCount()
@@ -388,6 +420,9 @@ class MainWindow(QMainWindow):
             event.ignore()
             if not self._closing:
                 self._closing = True
+                self.rounds.engine.pause()
+                self.rounds.setEnabled(False)
+                self.rounds.refresh()
                 self.connection_note.setText("Bluetooth通信を終了しています…")
                 self._refresh_controls()
                 self._controller.shutdown()
