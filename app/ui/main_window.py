@@ -1,0 +1,393 @@
+"""Minimal, native desktop diagnostic UI for the foundation milestone."""
+from PySide6.QtCore import QSettings, Qt, Slot
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QLayout,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.bluetooth.controller import BluetoothController
+from app.core.diagnostics import DiagnosticTracker
+from app.core.events import CHANGE_CODE, EventKind, InputEvent, SEGMENTS, simulate
+
+
+STYLESHEET = """
+QMainWindow, QWidget#root { background: #10171d; color: #e7eef2; }
+QWidget { font-family: "Segoe UI", "Yu Gothic UI", sans-serif; font-size: 14px; }
+QLabel { color: #e7eef2; }
+QLabel[muted="true"] { color: #a8b8c4; }
+QFrame#panel { background: #19232b; border: 1px solid #2b3c47; border-radius: 12px; }
+QLabel#brand { color: #eff9f8; font-size: 29px; font-weight: 700; }
+QLabel#hit { color: #76e0cb; font-size: 64px; font-weight: 700; }
+QLabel#points { color: #eff9f8; font-size: 36px; font-weight: 650; }
+QLabel#metric { color: #eff9f8; font-size: 25px; font-weight: 650; }
+QLabel#sectionTitle { color: #eff9f8; font-size: 17px; font-weight: 650; }
+QLabel#status { background: #273843; color: #e7eef2; padding: 8px 13px; border-radius: 7px; }
+QLabel#status[connected="true"] { background: #20423c; color: #9af3d9; }
+QLabel#error { color: #ffb7a1; }
+QPushButton, QComboBox {
+    background: #263743; border: 1px solid #415661; border-radius: 7px;
+    padding: 6px 11px; color: #edf5f5;
+}
+QPushButton:hover, QComboBox:hover { background: #344957; border-color: #7995a3; }
+QPushButton:focus, QComboBox:focus { border: 2px solid #76e0cb; }
+QPushButton:disabled, QComboBox:disabled { background: #26323a; color: #84939d; border-color: #32414a; }
+QPushButton#primary { background: #16766c; color: white; border-color: #25968c; font-weight: 650; }
+QPushButton#primary:hover { background: #1c8a7f; }
+QPushButton#primary:disabled { background: #26323a; color: #84939d; border-color: #32414a; }
+QComboBox QAbstractItemView { background: #24343e; color: #edf5f5; selection-background-color: #286a64; }
+QTableWidget { background: #141e25; alternate-background-color: #1c2a33;
+    color: #e5edf0; border: 1px solid #30434f; gridline-color: #30434f; border-radius: 6px; }
+QHeaderView::section { background: #263943; color: #c7d6df; padding: 7px; border: none; }
+QTableWidget::item:selected { background: #286a64; color: white; }
+QScrollArea, QWidget#sideContent { background: transparent; border: 0; }
+QScrollBar:vertical { background: #19232b; width: 12px; }
+QScrollBar::handle:vertical { background: #50636e; min-height: 25px; border-radius: 5px; }
+"""
+
+
+def label(text: str, *, muted: bool = False, object_name: str | None = None) -> QLabel:
+    widget = QLabel(text)
+    if muted:
+        widget.setProperty("muted", True)
+    if object_name:
+        widget.setObjectName(object_name)
+    return widget
+
+
+def panel() -> QFrame:
+    widget = QFrame()
+    widget.setObjectName("panel")
+    return widget
+
+
+def button(text: str, *, primary: bool = False) -> QPushButton:
+    widget = QPushButton(text)
+    widget.setMinimumHeight(35)
+    if primary:
+        widget.setObjectName("primary")
+    return widget
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, controller=None, settings=None):
+        super().__init__()
+        self.setWindowTitle("DartsLab — 接続と命中テスト")
+        self.resize(1120, 760)
+        self.setMinimumSize(860, 660)
+        self._controller = controller or BluetoothController(self)
+        self._settings = settings if settings is not None else QSettings("DartsLab", "DartsLab")
+        self._tracker = DiagnosticTracker()
+        self._state = "disconnected"
+        self._busy = False
+        self._closing = False
+        self._stopped = False
+        self._build()
+        self._bind()
+        self._refresh_controls()
+
+    def _build(self):
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        self.setStyleSheet(STYLESHEET)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(24, 20, 24, 16)
+        outer.setSpacing(14)
+
+        header = QHBoxLayout()
+        title = QVBoxLayout()
+        title.setSpacing(1)
+        title.addWidget(label("DartsLab", object_name="brand"))
+        title.addWidget(label("接続と命中テスト", muted=True))
+        header.addLayout(title)
+        header.addStretch()
+        self.status = label("未接続", object_name="status")
+        header.addWidget(self.status)
+        outer.addLayout(header)
+
+        content = QHBoxLayout()
+        content.setSpacing(14)
+        outer.addLayout(content, 1)
+
+        sidebar = QScrollArea()
+        sidebar.setFixedWidth(310)
+        sidebar.setWidgetResizable(True)
+        sidebar.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_content = QWidget()
+        side_content.setObjectName("sideContent")
+        sidebar.setWidget(side_content)
+        side = QVBoxLayout(side_content)
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        side.setSpacing(10)
+        content.addWidget(sidebar, 0)
+
+        connection = panel()
+        connection_layout = QVBoxLayout(connection)
+        connection_layout.setContentsMargins(14, 13, 14, 13)
+        connection_layout.setSpacing(8)
+        connection_layout.addWidget(label("Bluetooth", object_name="sectionTitle"))
+        hint = label("ボードの電源を入れ、公式アプリとの接続を解除してから検索。", muted=True)
+        hint.setWordWrap(True)
+        connection_layout.addWidget(hint)
+        self.scan = button("機器を検索")
+        connection_layout.addWidget(self.scan)
+        self.devices = QComboBox()
+        self.devices.setMinimumHeight(35)
+        self.devices.setMinimumContentsLength(12)
+        self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.devices.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        connection_layout.addWidget(self.devices)
+        conn_row = QHBoxLayout()
+        self.connect_button = button("接続", primary=True)
+        self.disconnect_button = button("切断")
+        conn_row.addWidget(self.connect_button)
+        conn_row.addWidget(self.disconnect_button)
+        connection_layout.addLayout(conn_row)
+        self.connection_note = label("周辺の機器を検索してください", muted=True)
+        self.connection_note.setWordWrap(True)
+        connection_layout.addWidget(self.connection_note)
+        side.addWidget(connection)
+
+        sim = panel()
+        sim_layout = QVBoxLayout(sim)
+        sim_layout.setContentsMargins(14, 13, 14, 13)
+        sim_layout.setSpacing(8)
+        sim_layout.addWidget(label("テスト入力", object_name="sectionTitle"))
+        sim_hint = label("ボード未接続時に命中通知を模擬します。実際の投球ではありません。", muted=True)
+        sim_hint.setWordWrap(True)
+        sim_layout.addWidget(sim_hint)
+        self.segment_choice = QComboBox()
+        self.segment_choice.setMinimumHeight(35)
+        for code in [0x52, 0x51] + list(range(1, 81)):
+            self.segment_choice.addItem(SEGMENTS[code].name, code)
+        sim_layout.addWidget(self.segment_choice)
+        self.sim_hit = button("選択したエリアに命中", primary=True)
+        sim_layout.addWidget(self.sim_hit)
+        self.sim_buttons = []
+        quick = QGridLayout()
+        for index, (name, code) in enumerate((("IN BULL", 0x52), ("OUT BULL", 0x51), ("T20", 0x50), ("S20", 0x14))):
+            control = button(name)
+            control.clicked.connect(lambda _checked=False, c=code: self._simulate(c))
+            self.sim_buttons.append(control)
+            quick.addWidget(control, index // 2, index % 2)
+        sim_layout.addLayout(quick)
+        self.sim_change = button("チェンジ")
+        sim_layout.addWidget(self.sim_change)
+        side.addWidget(sim)
+
+        self.error_label = label("", object_name="error")
+        self.error_label.setWordWrap(True)
+        self.error_label.setMaximumWidth(294)
+        side.addWidget(self.error_label)
+        side.addStretch(1)
+
+        main = QVBoxLayout()
+        main.setSpacing(12)
+        content.addLayout(main, 1)
+
+        live = panel()
+        live_layout = QVBoxLayout(live)
+        live_layout.setContentsMargins(18, 16, 18, 16)
+        live_layout.setSpacing(8)
+        live_top = QHBoxLayout()
+        live_top.addWidget(label("最後の命中" , object_name="sectionTitle"))
+        live_top.addStretch()
+        self.source = label("—", muted=True)
+        live_top.addWidget(self.source)
+        live_layout.addLayout(live_top)
+        self.hit = label("—", object_name="hit")
+        self.hit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hit.setMinimumHeight(102)
+        live_layout.addWidget(self.hit, 1)
+        self.points = label("— 点", object_name="points")
+        self.points.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        live_layout.addWidget(self.points)
+        point_hint = label("テスト得点（ブルは両方50点）", muted=True)
+        point_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        live_layout.addWidget(point_hint)
+        metrics = QHBoxLayout()
+        for caption, attr in (("認識した命中数", "count"), ("直前の命中から", "interval")):
+            self_metric = QVBoxLayout()
+            self_metric.addWidget(label(caption, muted=True))
+            value = label("0" if attr == "count" else "— 秒", object_name="metric")
+            setattr(self, attr, value)
+            self_metric.addWidget(value)
+            metrics.addLayout(self_metric, 1)
+        live_layout.addLayout(metrics)
+        main.addWidget(live, 1)
+
+        history = panel()
+        history_layout = QVBoxLayout(history)
+        history_layout.setContentsMargins(16, 12, 16, 12)
+        history_top = QHBoxLayout()
+        history_top.addWidget(label("受信ログ", object_name="sectionTitle"))
+        history_top.addStretch()
+        self.clear = button("ログをクリア")
+        history_top.addWidget(self.clear)
+        history_layout.addLayout(history_top)
+        self.log = QTableWidget(0, 4)
+        self.log.setHorizontalHeaderLabels(["受信時刻", "入力", "内容", "通知データ"])
+        self.log.verticalHeader().setVisible(False)
+        self.log.setAlternatingRowColors(True)
+        self.log.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.log.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.log.setWordWrap(False)
+        h = self.log.horizontalHeader()
+        h.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        history_layout.addWidget(self.log, 1)
+        main.addWidget(history, 1)
+        outer.addWidget(label("接続検証版 · ゲーム・3投管理・履歴保存は次の実装。間隔は受信時刻に基づきます。", muted=True))
+
+    def _bind(self):
+        c = self._controller
+        self.scan.clicked.connect(self._scan)
+        self.connect_button.clicked.connect(self._connect_selected)
+        self.disconnect_button.clicked.connect(c.disconnect)
+        self.devices.currentIndexChanged.connect(self._refresh_controls)
+        self.sim_hit.clicked.connect(lambda: self._simulate(self.segment_choice.currentData()))
+        self.sim_change.clicked.connect(lambda: self._simulate(CHANGE_CODE))
+        self.clear.clicked.connect(self._clear)
+        c.devices_found.connect(self._on_devices)
+        c.status_changed.connect(self._on_status)
+        c.input_received.connect(self._on_event)
+        c.error.connect(self._on_error)
+        c.busy_changed.connect(self._on_busy)
+        c.stopped.connect(self._on_stopped)
+
+    @Slot()
+    def _scan(self):
+        self.error_label.clear()
+        self.connection_note.setText("検索中…約8秒お待ちください")
+        self.devices.clear()
+        self._controller.scan()
+
+    @Slot()
+    def _connect_selected(self):
+        address = self.devices.currentData()
+        if address:
+            self.error_label.clear()
+            self._controller.connect(address)
+
+    @Slot(object)
+    def _on_devices(self, devices):
+        self.devices.clear()
+        address = self._settings.value("last_ble_address", "", type=str)
+        remembered = -1
+        for index, dev in enumerate(devices):
+            self.devices.addItem(f"{dev.name} · {dev.address}", dev.address)
+            if dev.address == address:
+                remembered = index
+        if remembered != -1:
+            self.devices.setCurrentIndex(remembered)
+        self.connection_note.setText(f"{len(devices)}台の機器を検出しました" if devices else "機器が見つかりません。Bluetoothとボードの電源を確認してください。")
+        self._refresh_controls()
+
+    @Slot(str, str)
+    def _on_status(self, state, detail):
+        self._state = state
+        self._tracker.reset_timing()
+        self.interval.setText("— 秒")
+        self.status.setText({"connected": "接続済み", "connecting": "接続中", "disconnected": "未接続"}.get(state, state))
+        self.status.setProperty("connected", state == "connected")
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+        self.connection_note.setText(detail)
+        if state == "connected":
+            address = self.devices.currentData()
+            if address:
+                self._settings.setValue("last_ble_address", address)
+        self._refresh_controls()
+
+    @Slot(bool)
+    def _on_busy(self, busy):
+        self._busy = busy
+        self._refresh_controls()
+
+    @Slot(str)
+    def _on_error(self, error):
+        self.error_label.setText(error)
+        self.connection_note.setText("操作に失敗しました。再試行できます。")
+
+    def _refresh_controls(self, *_args):
+        free = not self._busy and not self._closing
+        offline = self._state == "disconnected"
+        self.scan.setEnabled(free and offline)
+        self.devices.setEnabled(free and offline)
+        self.connect_button.setEnabled(free and offline and self.devices.currentData() is not None)
+        self.disconnect_button.setEnabled(free and self._state == "connected")
+        for control in [self.segment_choice, self.sim_hit, self.sim_change, *self.sim_buttons]:
+            control.setEnabled(free and offline)
+
+    def _simulate(self, code):
+        if not self._busy and not self._closing and self._state == "disconnected" and code is not None:
+            self._on_event(simulate(int(code)))
+
+    @Slot(object)
+    def _on_event(self, event: InputEvent):
+        reading = self._tracker.accept(event)
+        source_text = "Bluetooth" if event.source == "ble" else "テスト"
+        self.source.setText(source_text)
+        self.count.setText(str(reading.hits))
+        self.interval.setText("— 秒" if reading.interval_seconds is None else f"{reading.interval_seconds:.3f} 秒")
+        if event.kind == EventKind.HIT and event.segment is not None:
+            content = event.segment.name
+            self.hit.setText(content)
+            self.points.setText(f"{event.segment.score} 点")
+        elif event.kind == EventKind.CHANGE:
+            content = "CHANGE"
+            self.hit.setText("CHANGE")
+            self.points.setText("— 点")
+        else:
+            content = event.reason or "未知の通知"
+            self.hit.setText("不明")
+            self.points.setText("— 点")
+        if self.log.rowCount() >= 150:
+            self.log.removeRow(0)
+        row = self.log.rowCount()
+        self.log.insertRow(row)
+        stamp = event.received_at.astimezone().strftime("%H:%M:%S.%f")[:-3]
+        for column, value in enumerate((stamp, source_text, content, event.raw.hex(" "))):
+            self.log.setItem(row, column, QTableWidgetItem(value))
+        self.log.scrollToBottom()
+
+    @Slot()
+    def _clear(self):
+        self._tracker.clear()
+        self.log.setRowCount(0)
+        self.hit.setText("—")
+        self.points.setText("— 点")
+        self.count.setText("0")
+        self.interval.setText("— 秒")
+        self.source.setText("—")
+
+    @Slot()
+    def _on_stopped(self):
+        self._stopped = True
+        self.close()
+
+    def closeEvent(self, event):
+        if self._stopped:
+            event.accept()
+        else:
+            event.ignore()
+            if not self._closing:
+                self._closing = True
+                self.connection_note.setText("Bluetooth通信を終了しています…")
+                self._refresh_controls()
+                self._controller.shutdown()
