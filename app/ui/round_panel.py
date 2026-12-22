@@ -111,10 +111,10 @@ class RoundPanel(QFrame):
     manual_input = Signal(object)
     timing_reset = Signal()
 
-    def __init__(self, settings):
+    def __init__(self, settings, *, on_update=None):
         super().__init__()
         self.setObjectName("panel")
-        self.engine = RoundEngine()
+        self.engine = RoundEngine(on_update=on_update)
         self.settings = settings
         layout = QVBoxLayout(self)
         header = QHBoxLayout()

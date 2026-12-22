@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from math import isfinite
 from time import perf_counter_ns
+from typing import Callable
 
 from .events import EventKind, InputEvent, Segment
 
@@ -29,10 +30,18 @@ class Dart:
     event: InputEvent | None = None
     sequence: int | None = None
     breaks_before: frozenset[str] = frozenset()
+    input_no: int | None = None  # Includes ignored notifications, unlike sequence.
+    inferred: bool = False
 
     @property
     def name(self):
         return self.segment.name if self.segment else "MISS"
+
+    @property
+    def source(self):
+        if self.event:
+            return self.event.source
+        return "inferred" if self.inferred else "manual"
 
     @property
     def observed_ns(self):
@@ -108,10 +117,24 @@ def analyze(round_: Round, threshold_ns: int) -> tuple[Timing, ...]:
     return tuple(result)
 
 
+@dataclass(frozen=True)
+class RoundUpdate:
+    """Immutable changes belonging to one operation, safe to hand to another thread."""
+    action: str
+    occurred_at: datetime
+    monotonic_ns: int
+    number: int
+    threshold_ns: int
+    turns: tuple[tuple[int, Round], ...]
+    notification: tuple[int, InputEvent, str] | None = None
+    correction: Correction | None = None
+
+
 class RoundEngine:
     """One active turn and immutable completed turns, numbered from one."""
 
-    def __init__(self, clock=perf_counter_ns):
+    def __init__(self, clock=perf_counter_ns, *, on_update: Callable[[RoundUpdate], None] | None = None):
+        self._on_update = on_update
         self._clock = clock
         self.completed: list[Round] = []
         self.current = Round()
@@ -124,6 +147,14 @@ class RoundEngine:
         self._paused_at: int | None = None
         self.disconnected = False
         self.configure(ChangeMode.BOTH, 3, 10)
+
+    def _publish(self, action, *, turns=(), notification=None, correction=None):
+        if self._on_update is not None:
+            self._on_update(RoundUpdate(
+                action, datetime.now(timezone.utc), self._clock(),
+                turns[0][0] if turns else self.number, self.threshold_ns,
+                turns, notification, correction,
+            ))
 
     @property
     def number(self):
@@ -164,20 +195,27 @@ class RoundEngine:
         if deadline is None or self._clock() < deadline:
             return False
         self._close(CloseReason.AUTO, deadline)
+        self._publish("change:auto", turns=((self.number - 1, self.completed[-1]),))
         return True
 
     def pause(self):
         if not self.paused:
             self._paused_at = self._clock()
             self._breaks.add("一時停止")
+            self._publish("pause")
 
     def disconnect(self):
+        if self.disconnected:
+            return
         self.pause()
         self.disconnected = True
         self._breaks.add("切断")
+        self._publish("disconnect")
 
     def reconnect(self):
+        action = "reconnect" if self.disconnected else "connect"
         self.disconnected = False  # Explicit resume still required.
+        self._publish(action)
 
     def resume(self):
         if not self.paused or self.disconnected:
@@ -187,11 +225,23 @@ class RoundEngine:
             self._locked_at += now - self._paused_at
         self._accept_from = now
         self._paused_at = None
+        self._publish("resume")
 
     def accept(self, event: InputEvent, *, source_ready: bool = True) -> str:
         """Keep every notification, including rejected ones, with its disposition."""
+        previous, before = self.number, self.current
         outcome = self._apply(event) if source_ready else "入力元未接続"
         self.inputs.append((event, outcome))
+        # A late timer can close one turn and accept a hit in the next atomically.
+        turns = ()
+        action = "input"
+        if self.number != previous:
+            closed = self.completed[-1]
+            turns = ((previous, closed),)
+            action = f"change:{closed.closed_by.value}"
+        if self.current is not before and self.current.throws:
+            turns += ((self.number, self.current),)
+        self._publish(action, turns=turns, notification=(len(self.inputs), event, outcome))
         return outcome
 
     def _apply(self, event):
@@ -216,7 +266,7 @@ class RoundEngine:
         if self.locked:
             return "入力ロック"
         self._sequence += 1
-        dart = Dart(event.segment, event, self._sequence, frozenset(self._breaks))
+        dart = Dart(event.segment, event, self._sequence, frozenset(self._breaks), len(self.inputs) + 1)
         self._breaks.clear()
         self.current = replace(self.current, throws=self.current.throws + (dart,))
         if self.locked:
@@ -227,11 +277,12 @@ class RoundEngine:
         if reason not in (CloseReason.BUST, CloseReason.FINISH) or not self.current.throws or self.paused:
             raise ValueError("早期終了できません")
         self._close(reason, self._clock())
+        self._publish(f"change:{reason.value}", turns=((self.number - 1, self.completed[-1]),))
 
     def _close(self, reason, boundary):
         turn = self.current
         if reason == CloseReason.MANUAL and not self.locked:
-            missing = (Dart(None),) * (3 - len(turn.throws))
+            missing = (Dart(None, inferred=True),) * (3 - len(turn.throws))
             turn = Round(turn.throws + missing, order_known=False)
         self.completed.append(replace(turn, closed_by=reason))
         self.current = Round()
@@ -253,7 +304,8 @@ class RoundEngine:
                 if not 0 <= index < len(before.throws) or index in used:
                     raise ValueError("元の投球番号が不正です")
                 used.add(index)
-                throws.append(replace(before.throws[index], segment=segment))
+                original = before.throws[index]
+                throws.append(replace(original, segment=segment, inferred=original.inferred and segment is None))
         after = Round(tuple(throws), order_known or not throws, before.closed_by)
         if before != after:
             self._record_edit(number, "訂正", before, after)
@@ -270,7 +322,9 @@ class RoundEngine:
         self._record_edit(number, "取消", before, after)
 
     def _record_edit(self, number, operation, before, after):
-        self.corrections.append(Correction(number, operation, before, after, datetime.now(timezone.utc)))
+        correction = Correction(number, operation, before, after, datetime.now(timezone.utc))
+        self.corrections.append(correction)
+        self._publish("correction", turns=((number, after),), correction=correction)
         if number < self.number:
             self.completed[number - 1] = after
             return

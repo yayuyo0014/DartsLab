@@ -1,5 +1,7 @@
 """Minimal, native desktop diagnostic UI for the foundation milestone."""
-from PySide6.QtCore import QSettings, Qt, Slot
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -22,6 +24,8 @@ from PySide6.QtWidgets import (
 from app.bluetooth.controller import BluetoothController
 from app.core.diagnostics import DiagnosticTracker
 from app.core.events import CHANGE_CODE, EventKind, InputEvent, SEGMENTS, simulate
+from app.database.worker import DatabaseWorker
+from .history import SavedHistory
 from .round_panel import RoundPanel
 
 
@@ -84,13 +88,23 @@ def button(text: str, *, primary: bool = False) -> QPushButton:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, controller=None, settings=None):
+    def __init__(self, controller=None, settings=None, *, database_path=None):
         super().__init__()
         self.setWindowTitle("DartsLab — 接続と命中テスト")
         self.resize(1120, 760)
         self.setMinimumSize(860, 660)
         self._controller = controller or BluetoothController(self)
         self._settings = settings if settings is not None else QSettings("DartsLab", "DartsLab")
+        if database_path is None:
+            if settings is not None and settings.format() == QSettings.Format.IniFormat:
+                directory = Path(settings.fileName()).parent
+            else:
+                directory = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+            database_path = directory / "diagnostics.sqlite3"
+        self.database = DatabaseWorker(Path(database_path), self)
+        self.history = None
+        self._ble_stopped = False
+        self._save_failed = False
         self._tracker = DiagnosticTracker()
         self._state = "disconnected"
         self._busy = False
@@ -99,6 +113,7 @@ class MainWindow(QMainWindow):
         self._build()
         self._bind()
         self._refresh_controls()
+        self.database.start()
 
     def _build(self):
         root = QWidget()
@@ -116,6 +131,9 @@ class MainWindow(QMainWindow):
         title.addWidget(label("接続と命中テスト", muted=True))
         header.addLayout(title)
         header.addStretch()
+        self.saved = button("保存済み履歴")
+        self.saved.setEnabled(False)
+        header.addWidget(self.saved)
         self.status = label("未接続", object_name="status")
         header.addWidget(self.status)
         outer.addLayout(header)
@@ -201,7 +219,7 @@ class MainWindow(QMainWindow):
         main.setSpacing(12)
         content.addLayout(main, 1)
 
-        self.rounds = RoundPanel(self._settings)
+        self.rounds = RoundPanel(self._settings, on_update=self.database.save)
         main.addWidget(self.rounds)
         live = panel()
         live_layout = QVBoxLayout(live)
@@ -251,10 +269,18 @@ class MainWindow(QMainWindow):
         h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         history_layout.addWidget(self.log, 1)
         main.addWidget(history, 1)
-        outer.addWidget(label("非公式 • 診断得点は両ブル50点。投球・受信履歴は終了時に消えます。", muted=True))
+        self.db_status = label("診断DBを準備中…")
+        self.db_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.db_status.setWordWrap(True)
+        self.db_status.setToolTip(str(self.database.path))
+        outer.addWidget(self.db_status)
 
     def _bind(self):
         c = self._controller
+        self.saved.clicked.connect(self._show_history)
+        self.database.ready.connect(self._database_ready)
+        self.database.failed.connect(self._database_error)
+        self.database.finished.connect(self._database_finished)
         self.scan.clicked.connect(self._scan)
         self.connect_button.clicked.connect(self._connect_selected)
         self.disconnect_button.clicked.connect(self._disconnect)
@@ -409,9 +435,43 @@ class MainWindow(QMainWindow):
         self.source.setText("—")
 
     @Slot()
+    def _show_history(self):
+        if self.history is None:
+            self.history = SavedHistory(self.database, self.rounds.engine, self)
+        self.history.show()
+        self.history.raise_()
+        self.history.load(0)
+
+    @Slot()
+    def _database_ready(self):
+        self.db_status.setText("非公式 • 両ブル50点 • 診断専用のローカルDBに自動保存中")
+        self.saved.setEnabled(not self._closing)
+
+    @Slot(str)
+    def _database_error(self, error):
+        self._save_failed = True
+        self.saved.setEnabled(False)
+        self.db_status.setStyleSheet("color: #ffb7a1; font-weight: bold;")
+        self.db_status.setText(f"保存失敗 • 自動保存を停止しました。未保存の記録は終了時に失われます。{error}")
+
+    @Slot()
     def _on_stopped(self):
-        self._stopped = True
-        self.close()
+        # Drain BLE first so its final queued events precede the database stop marker.
+        self._ble_stopped = True
+        if self.database.isFinished():
+            self._database_finished()
+        else:
+            self.database.shutdown()
+
+    @Slot()
+    def _database_finished(self):
+        if self._ble_stopped and not self._stopped:
+            self._stopped = True
+            if self.database.error and not self._error_seen_on_close:
+                self._database_error(self.database.error)
+                self.connection_note.setText("保存に失敗しました。確認後、もう一度閉じてください。")
+            else:
+                self.close()
 
     def closeEvent(self, event):
         if self._stopped:
@@ -420,9 +480,13 @@ class MainWindow(QMainWindow):
             event.ignore()
             if not self._closing:
                 self._closing = True
+                self._error_seen_on_close = self._save_failed
+                self.saved.setEnabled(False)
+                if self.history:
+                    self.history.close()
                 self.rounds.engine.pause()
                 self.rounds.setEnabled(False)
                 self.rounds.refresh()
-                self.connection_note.setText("Bluetooth通信を終了しています…")
+                self.connection_note.setText("通信を終了し、残りの記録を保存しています…")
                 self._refresh_controls()
                 self._controller.shutdown()
