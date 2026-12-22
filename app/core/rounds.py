@@ -133,7 +133,9 @@ class RoundUpdate:
 class RoundEngine:
     """One active turn and immutable completed turns, numbered from one."""
 
-    def __init__(self, clock=perf_counter_ns, *, on_update: Callable[[RoundUpdate], None] | None = None):
+    def __init__(self, clock=perf_counter_ns, *, round_limit: int | None = None,
+                 on_update: Callable[[RoundUpdate], None] | None = None):
+        self.round_limit = round_limit
         self._on_update = on_update
         self._clock = clock
         self.completed: list[Round] = []
@@ -159,6 +161,10 @@ class RoundEngine:
     @property
     def number(self):
         return len(self.completed) + 1
+
+    @property
+    def finished(self):
+        return self.round_limit is not None and len(self.completed) >= self.round_limit
 
     @property
     def paused(self):
@@ -245,6 +251,8 @@ class RoundEngine:
         return outcome
 
     def _apply(self, event):
+        if self.finished:
+            return "終了済み"
         if self.paused:
             return "切断中" if self.disconnected else "一時停止中"
         if event.monotonic_ns < self._accept_from:
@@ -263,6 +271,8 @@ class RoundEngine:
         deadline = self.deadline_ns
         if deadline is not None and event.monotonic_ns >= deadline:
             self._close(CloseReason.AUTO, deadline)
+            if self.finished:
+                return "終了済み"
         if self.locked:
             return "入力ロック"
         self._sequence += 1
@@ -292,6 +302,8 @@ class RoundEngine:
 
     def edit(self, number: int, slots: list[tuple[int | None, Segment | None]], *, order_known: bool):
         """Slots pair the original zero-based index (None for insertion) with a new value."""
+        if self.finished and number == self.number:
+            raise ValueError("最終ラウンドを超えています")
         before = self.get_round(number)
         if len(slots) > 3 or (before.closed_by and len(slots) != len(before.throws)):
             raise ValueError("確定ラウンドの投数は変更できません")
@@ -324,10 +336,13 @@ class RoundEngine:
     def _record_edit(self, number, operation, before, after):
         correction = Correction(number, operation, before, after, datetime.now(timezone.utc))
         self.corrections.append(correction)
-        self._publish("correction", turns=((number, after),), correction=correction)
         if number < self.number:
             self.completed[number - 1] = after
-            return
+        else:
+            self._replace_current(before, after)
+        self._publish("correction", turns=((number, after),), correction=correction)
+
+    def _replace_current(self, before, after):
         # Ignore queued notifications captured before the edit unlocked input.
         if before.closed_by or len(before.throws) == 3:
             self._accept_from = self._clock()

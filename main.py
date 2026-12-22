@@ -11,6 +11,7 @@ def main() -> int:
     app.setApplicationName("DartsLab")
     app.setOrganizationName("DartsLab")
     window = MainWindow()
+    window.show_home()
     window.show()
     return app.exec()
 

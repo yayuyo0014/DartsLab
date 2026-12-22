@@ -45,63 +45,47 @@ class HistoryRow:
 
 
 @contextmanager
-def open_database(path: Path):
+def open_database(path: Path, *, games=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=2)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
-        migrate(db, path)
+        migrate(db, path, games=games)
         yield db
 
 
-class SessionStore:
-    """Use only while holding the writer lock for this database."""
+class RoundWriter:
+    """Persist a RoundEngine operation inside the caller's transaction."""
+    db: sqlite3.Connection
+    id: str
 
-    def __init__(self, db: sqlite3.Connection, started_utc=None):
-        self.db = db
-        self.id = uuid4().hex
-        with db:
-            # An unclean stop has no known end time. Never synthesize one.
-            db.execute("UPDATE sessions SET status='interrupted' WHERE status='active'")
-            db.execute("INSERT INTO sessions(id,mode,started_utc,status) VALUES (?,'diagnostic',?,'active')",
-                       (self.id, started_utc or utc()))
-
-    def finish(self):
-        with self.db:
+    def _write_update(self, change: RoundUpdate):
+        input_no = None
+        if change.notification:
+            input_no, event, disposition = change.notification
             self.db.execute("""
-                UPDATE sessions SET ended_utc=?, status=CASE WHEN EXISTS(
-                    SELECT 1 FROM turns WHERE session_id=? AND close_reason IS NULL
-                ) THEN 'incomplete' ELSE 'closed' END WHERE id=?
-            """, (utc(), self.id, self.id))
-
-    def save(self, change: RoundUpdate):
-        with self.db:
-            input_no = None
-            if change.notification:
-                input_no, event, disposition = change.notification
-                self.db.execute("""
-                    INSERT INTO input_events(session_id,input_no,source,kind,raw_payload,received_utc,
-                                             monotonic_ns,segment_code,disposition,reason)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
-                """, (self.id, input_no, event.source, event.kind.value, event.raw,
-                      event.received_at.astimezone(timezone.utc).isoformat(), event.monotonic_ns,
-                      code(event.segment), disposition, event.reason))
-            for number, turn in change.turns:
-                self._write_turn(number, turn, change.threshold_ns)
-            edit = change.correction
-            if edit:
-                self.db.execute("""
-                    INSERT INTO corrections(session_id,round_no,operation,created_utc,before_json,after_json)
-                    VALUES (?,?,?,?,?,?)
-                """, (self.id, edit.number, edit.operation, edit.created_at.isoformat(),
-                      snapshot(edit.before), snapshot(edit.after)))
-            if change.action != "input":
-                self.db.execute("""
-                    INSERT INTO timeline_events(session_id,round_no,kind,occurred_utc,monotonic_ns,input_no)
-                    VALUES (?,?,?,?,?,?)
-                """, (self.id, change.number, change.action, change.occurred_at.isoformat(),
-                      change.monotonic_ns, input_no))
+                INSERT INTO input_events(session_id,input_no,source,kind,raw_payload,received_utc,
+                                         monotonic_ns,segment_code,disposition,reason)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (self.id, input_no, event.source, event.kind.value, event.raw,
+                  event.received_at.astimezone(timezone.utc).isoformat(), event.monotonic_ns,
+                  code(event.segment), disposition, event.reason))
+        for number, turn in change.turns:
+            self._write_turn(number, turn, change.threshold_ns)
+        edit = change.correction
+        if edit:
+            self.db.execute("""
+                INSERT INTO corrections(session_id,round_no,operation,created_utc,before_json,after_json)
+                VALUES (?,?,?,?,?,?)
+            """, (self.id, edit.number, edit.operation, edit.created_at.isoformat(),
+                  snapshot(edit.before), snapshot(edit.after)))
+        if change.action != "input":
+            self.db.execute("""
+                INSERT INTO timeline_events(session_id,round_no,kind,occurred_utc,monotonic_ns,input_no)
+                VALUES (?,?,?,?,?,?)
+            """, (self.id, change.number, change.action, change.occurred_at.isoformat(),
+                  change.monotonic_ns, input_no))
 
     def _write_turn(self, number, turn, threshold_ns):
         # Replace only the affected projection (at most three slots). Raw data is append-only.
@@ -127,6 +111,31 @@ class SessionStore:
                   dart.segment.score if dart.segment else 0, dart.observed_ns,
                   timing.elapsed_ns, timing.interval_ns, json.dumps(sorted(dart.breaks_before)),
                   json.dumps(sorted(timing.excluded))))
+
+
+class SessionStore(RoundWriter):
+    """Use only while holding the writer lock for this database."""
+
+    def __init__(self, db: sqlite3.Connection, started_utc=None):
+        self.db = db
+        self.id = uuid4().hex
+        with db:
+            # An unclean stop has no known end time. Never synthesize one.
+            db.execute("UPDATE sessions SET status='interrupted' WHERE status='active'")
+            db.execute("INSERT INTO sessions(id,mode,started_utc,status) VALUES (?,'diagnostic',?,'active')",
+                       (self.id, started_utc or utc()))
+
+    def finish(self):
+        with self.db:
+            self.db.execute("""
+                UPDATE sessions SET ended_utc=?, status=CASE WHEN EXISTS(
+                    SELECT 1 FROM turns WHERE session_id=? AND close_reason IS NULL
+                ) THEN 'incomplete' ELSE 'closed' END WHERE id=?
+            """, (utc(), self.id, self.id))
+
+    def save(self, change: RoundUpdate):
+        with self.db:
+            self._write_update(change)
 
     def history(self, threshold_ns: int, offset=0, limit=50) -> list[HistoryRow]:
         """Read bounded pages of turns. Reapply today's threshold to original observations."""

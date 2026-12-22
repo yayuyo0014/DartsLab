@@ -1,7 +1,8 @@
-"""Minimal, native desktop diagnostic UI for the foundation milestone."""
+"""Desktop navigation, Bluetooth routing and diagnostic controls."""
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths, Qt, Slot
+from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -25,6 +27,7 @@ from app.bluetooth.controller import BluetoothController
 from app.core.diagnostics import DiagnosticTracker
 from app.core.events import CHANGE_CODE, EventKind, InputEvent, SEGMENTS, simulate
 from app.database.worker import DatabaseWorker
+from .count_up import GamePage, Home
 from .history import SavedHistory
 from .round_panel import RoundPanel
 
@@ -43,7 +46,7 @@ QLabel#sectionTitle { color: #eff9f8; font-size: 17px; font-weight: 650; }
 QLabel#status { background: #273843; color: #e7eef2; padding: 8px 13px; border-radius: 7px; }
 QLabel#status[connected="true"] { background: #20423c; color: #9af3d9; }
 QLabel#error { color: #ffb7a1; }
-QPushButton, QComboBox, QDoubleSpinBox {
+QPushButton, QComboBox, QDoubleSpinBox, QSpinBox {
     background: #263743; border: 1px solid #415661; border-radius: 7px;
     padding: 6px 11px; color: #edf5f5;
 }
@@ -120,8 +123,18 @@ class MainWindow(QMainWindow):
         root.setObjectName("root")
         self.setCentralWidget(root)
         self.setStyleSheet(STYLESHEET)
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(24, 20, 24, 16)
+        shell = QVBoxLayout(root)
+        shell.setContentsMargins(12, 8, 12, 10)
+        self.pages = QStackedWidget()
+        shell.addWidget(self.pages, 1)
+        self.diagnostic = QWidget()
+        self.pages.addWidget(self.diagnostic)
+        self.home = Home(self._settings)
+        self.pages.addWidget(self.home)
+        self.play = GamePage(self.database)
+        self.pages.addWidget(self.play)
+        outer = QVBoxLayout(self.diagnostic)
+        outer.setContentsMargins(12, 10, 12, 2)
         outer.setSpacing(14)
 
         header = QHBoxLayout()
@@ -131,6 +144,8 @@ class MainWindow(QMainWindow):
         title.addWidget(label("接続と命中テスト", muted=True))
         header.addLayout(title)
         header.addStretch()
+        self.back = button("ホーム")
+        header.addWidget(self.back)
         self.saved = button("保存済み履歴")
         self.saved.setEnabled(False)
         header.addWidget(self.saved)
@@ -269,14 +284,24 @@ class MainWindow(QMainWindow):
         h.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         history_layout.addWidget(self.log, 1)
         main.addWidget(history, 1)
-        self.db_status = label("診断DBを準備中…")
+        self.db_status = label("ローカルDBを準備中…")
         self.db_status.setTextFormat(Qt.TextFormat.PlainText)
         self.db_status.setWordWrap(True)
-        self.db_status.setToolTip(str(self.database.path))
-        outer.addWidget(self.db_status)
+        self.db_status.setToolTip(f"診断  {self.database.path}\nゲーム  {self.database.game_path}")
+        shell.addWidget(self.db_status)
 
     def _bind(self):
         c = self._controller
+        self.back.clicked.connect(self.show_home)
+        self.home.diagnostics.connect(self._show_diagnostic)
+        self.home.start.connect(self._start_game)
+        self.play.home.connect(self.show_home)
+        self.play.reconnect.connect(self._connect_selected)
+        self.play.fullscreen.connect(self._fullscreen)
+        self.home.fullscreen.connect(self._fullscreen)
+        QShortcut(QKeySequence("F11"), self, activated=self._fullscreen)
+        self.database.results_loaded.connect(self.home.show_results)
+        self.database.game_failed.connect(self._game_error)
         self.saved.clicked.connect(self._show_history)
         self.database.ready.connect(self._database_ready)
         self.database.failed.connect(self._database_error)
@@ -296,6 +321,47 @@ class MainWindow(QMainWindow):
         c.error.connect(self._on_error)
         c.busy_changed.connect(self._on_busy)
         c.stopped.connect(self._on_stopped)
+
+    @Slot()
+    def show_home(self):
+        if self.pages.currentWidget() is self.diagnostic and self.rounds.engine.current.throws:
+            self.rounds.engine.pause()
+            self.rounds.refresh()
+        self.setWindowTitle("DartsLab")
+        self.pages.setCurrentWidget(self.home)
+        self.home.load_settings()
+        self.database.request_results()
+        self._refresh_controls()
+
+    @Slot()
+    def _show_diagnostic(self):
+        self.setWindowTitle("DartsLab — 接続と命中テスト")
+        self.pages.setCurrentWidget(self.diagnostic)
+        self._reset_interval()
+
+    @Slot()
+    def _start_game(self):
+        if self._busy or self._closing:
+            return
+        rounds = self.home.rounds.value()
+        mode = self.home.mode.currentData()
+        wait = self.home.wait.value()
+        self._settings.setValue("count_up/rounds", rounds)
+        self._settings.setValue("round/mode", mode)
+        self._settings.setValue("round/wait", wait)
+        threshold = self._settings.value("round/threshold", 10.0, type=float)
+        self.rounds.engine.configure(mode, wait, threshold)
+        self.play.start(rounds=rounds, mode=mode, wait=wait, threshold=threshold,
+                        simulation=self._state != "connected")
+        self.setWindowTitle("DartsLab — COUNT UP")
+        self.pages.setCurrentWidget(self.play)
+
+    @Slot()
+    def _fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
 
     @Slot()
     def _scan(self):
@@ -337,6 +403,12 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def _on_status(self, state, detail):
+        if self.pages.currentWidget() is self.play and not self.play.game.simulation:
+            if state == "disconnected" and self._state == "connected":
+                self.play.game.engine.disconnect()
+            elif state == "connected":
+                self.play.game.engine.reconnect()
+            self.play.refresh()
         if state == "disconnected" and self._state == "connected":
             self.rounds.engine.disconnect()
         elif state == "connected":
@@ -366,12 +438,19 @@ class MainWindow(QMainWindow):
             # Disconnect failed and the provider still reports an active link.
             self.rounds.engine.reconnect()
             self.rounds.refresh()
+        if self.pages.currentWidget() is self.play:
+            self.play.status.setText("再接続に失敗しました。ボードの電源を確認してください。")
         self.error_label.setText(error)
         self.connection_note.setText("操作に失敗しました。再試行できます。")
 
     def _refresh_controls(self, *_args):
         free = not self._busy and not self._closing
         offline = self._state == "disconnected"
+        self.home.connection.setText(self.status.text())
+        self.home.play.setEnabled(free and (offline or self._state == "connected"))
+        self.home.play.setText("模擬プレイを開始" if offline else "実機でスタート")
+        self.play.connect_board.setEnabled(free and offline)
+        self.back.setEnabled(free)
         self.scan.setEnabled(free and offline)
         self.devices.setEnabled(free and offline)
         self.connect_button.setEnabled(free and offline and self.devices.currentData() is not None)
@@ -385,8 +464,15 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_event(self, event: InputEvent):
-        previous_number = self.rounds.engine.number
         source_ready = event.source != "ble" or self._state == "connected"
+        if self.pages.currentWidget() is self.play:
+            if not self._closing:
+                self.play.accept(event, source_ready=source_ready)
+            return
+        if self.pages.currentWidget() is self.home:
+            self.rounds.engine.accept(event, source_ready=False)
+            return
+        previous_number = self.rounds.engine.number
         outcome = self.rounds.engine.accept(event, source_ready=source_ready)
         self.rounds.refresh()
         if previous_number != self.rounds.engine.number:
@@ -444,8 +530,14 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _database_ready(self):
-        self.db_status.setText("非公式 • 両ブル50点 • 診断専用のローカルDBに自動保存中")
+        self.db_status.setText("非公式   •   両ブル50点   •   ローカルDBに自動保存中")
         self.saved.setEnabled(not self._closing)
+
+    @Slot(str)
+    def _game_error(self, error):
+        self._save_failed = True
+        self.db_status.setStyleSheet("color: #ffb7a1; font-weight: bold;")
+        self.db_status.setText(f"ゲーム保存失敗 • 未保存の記録は終了時に失われます。{error}")
 
     @Slot(str)
     def _database_error(self, error):
@@ -467,8 +559,9 @@ class MainWindow(QMainWindow):
     def _database_finished(self):
         if self._ble_stopped and not self._stopped:
             self._stopped = True
-            if self.database.error and not self._error_seen_on_close:
-                self._database_error(self.database.error)
+            error = self.database.error or self.database.game_error
+            if error and not self._error_seen_on_close:
+                self._database_error(error)
                 self.connection_note.setText("保存に失敗しました。確認後、もう一度閉じてください。")
             else:
                 self.close()
@@ -480,6 +573,10 @@ class MainWindow(QMainWindow):
             event.ignore()
             if not self._closing:
                 self._closing = True
+                self.pages.setEnabled(False)
+                if self.pages.currentWidget() is self.play:
+                    self.play.timer.stop()
+                    self.play.game.abandon()
                 self._error_seen_on_close = self._save_failed
                 self.saved.setEnabled(False)
                 if self.history:

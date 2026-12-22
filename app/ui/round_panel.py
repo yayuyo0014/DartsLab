@@ -29,12 +29,12 @@ class RoundEditor(QDialog):
         self.engine = engine
         layout = QVBoxLayout(self)
         self.number = QComboBox()
-        for n in range(engine.number, 0, -1):
+        for n in range(len(engine.completed) if engine.finished else engine.number, 0, -1):
             turn = engine.get_round(n)
             state = "進行中" if n == engine.number else "終了"
             order = "" if turn.order_known else " • 順序不明"
             self.number.addItem(f"ラウンド {n}   /   {turn.score} 点   /   {state}{order}", n)
-        if not engine.current.throws and engine.completed:
+        if not engine.finished and not engine.current.throws and engine.completed:
             self.number.setCurrentIndex(1)
         layout.addWidget(self.number)
         self.summary = QLabel()
@@ -45,7 +45,8 @@ class RoundEditor(QDialog):
         self.rows = []
         self.known = QCheckBox("上から順に投球順が確定している")
         layout.addWidget(self.known)
-        layout.addWidget(QLabel("保存は選択中のラウンドのみ。編集後は内容を確認して「再開」を押してください。"))
+        note = "保存すると結果を再計算します。" if engine.finished else "編集後は内容を確認して「再開」を押してください。"
+        layout.addWidget(QLabel("保存は選択中のラウンドのみ。" + note))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("キャンセル")
