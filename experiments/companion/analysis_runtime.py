@@ -239,7 +239,7 @@ class AnalysisRuntime:
             with self.paths["header"].open("x", encoding="utf-8-sig", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(["received_utc", "pixel_epoch_ms", "frame_sequence", "mode_candidate",
-                                 "round", "max_round", "confirmed_twice", "ocr_ms"])
+                                 "round", "max_round", "confirmed_twice", "ocr_ms", "layout_hint"])
                 f.flush()
                 self.ocr_ready.set()
                 while not self.stop_event.is_set():
@@ -273,7 +273,7 @@ class AnalysisRuntime:
                         confirmed = self.stability.accept(reading)
                         writer.writerow([datetime.now(timezone.utc).isoformat(), frame_epoch,
                                          frame_sequence, reading.mode or "", reading.round or "",
-                                         reading.max_round or "", bool(confirmed), elapsed])
+                                         reading.max_round or "", bool(confirmed), elapsed, reading.layout_hint])
                         f.flush()
                         self.emit("header", (reading, confirmed, elapsed))
         except (OSError, csv.Error) as exc:

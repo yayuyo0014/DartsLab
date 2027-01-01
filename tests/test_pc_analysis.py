@@ -7,7 +7,7 @@ from unittest.mock import patch
 from app.core.events import EventKind, decode_notification
 from experiments.companion.analysis_runtime import Metrics
 from experiments.companion.header_frames import (
-    FRAME, MAGIC, HeaderStability, header_regions, parse_header, parse_regions,
+    FRAME, MAGIC, HeaderImages, HeaderStability, classify_header_layout, header_regions, parse_header, parse_regions,
     read_header_frames, recognize_png, split_header_png,
 )
 from experiments.companion.receive_pixel import Reading
@@ -108,12 +108,81 @@ class PcAnalysisTest(unittest.TestCase):
         self.assertIsNone(parse_regions("701\n1/15 ROUND", "").round)
 
     def test_ocr_pipeline(self):
-        with patch("experiments.companion.header_frames.split_header_png", return_value=(b"title", b"round")), \
-                patch("experiments.companion.header_frames._recognize_region", side_effect=["701", "1/15 ROUND"]) as recognize:
-            reading, elapsed = recognize_png(b"png", "engine")
-        self.assertEqual(reading, parse_header("701\n1/15 ROUND"))
-        self.assertEqual([c.args for c in recognize.call_args_list], [(b"title", "engine", 6), (b"round", "engine", 7)])
-        self.assertGreaterEqual(elapsed, 0)
+        for layout, title, expected_image in [("red_header", "701", b"title"),
+                                             ("blue_header", "STANDARD\nCRICKET", b"enhanced")]:
+            with patch("experiments.companion.header_frames.prepare_header_png",
+                       return_value=HeaderImages(b"title", b"round", layout, b"enhanced")), \
+                    patch("experiments.companion.header_frames._recognize_region",
+                          side_effect=["1/15 ROUND", title]) as recognize:
+                reading, elapsed = recognize_png(b"png", "engine")
+            self.assertEqual(reading, parse_header(title+"\n1/15 ROUND"))
+            self.assertEqual(reading.layout_hint, layout)
+            self.assertEqual([c.args for c in recognize.call_args_list],
+                             [(b"round", "engine", 7), (expected_image, "engine", 6)])
+            self.assertGreaterEqual(elapsed, 0)
+
+    def test_color_layout_and_menu_boundary(self):
+        w, h = 100, 100
+        for color, hint in [(bytes((210,50,50)), "red_header"),
+                            (bytes((26,119,208)), "blue_header")]:
+            menu = color*(w*h)
+            self.assertEqual(classify_header_layout(w,h,menu), "menu_like")
+            bg = bytes((80,91,95))
+            game = (color*96+bg*4)*64+bg*w*36
+            self.assertEqual(classify_header_layout(w,h,game), hint)
+        self.assertEqual(classify_header_layout(w,h,b"\xff"*(w*h*3)), "unknown")
+
+    def test_menu_does_not_infer_a_game(self):
+        with patch("experiments.companion.header_frames.prepare_header_png",
+                   return_value=HeaderImages(b"title", b"round", "menu_like")), \
+                patch("experiments.companion.header_frames._recognize_region",
+                      return_value="HOME") as recognize:
+            reading, _ = recognize_png(b"png", "engine")
+        self.assertIsNone(reading.mode)
+        self.assertEqual(reading.layout_hint, "menu_like")
+        self.assertEqual(recognize.call_count, 1)
+
+    def test_blue_fallback_and_no_guess(self):
+        images = HeaderImages(b"title", b"round", "blue_header", b"enhanced")
+        for texts, expected in [
+            (["1/15 ROUND", "?", "STANDARD\nCRICKET"], "STANDARD CRICKET"),
+            (["1/15 ROUND", "?", "?", "STANDARD\nCRICKET\n1/15. ROUND"], "STANDARD CRICKET"),
+            (["1/15 ROUND", "?", "?", "?"], None),
+            (["1/15 ROUND", "?", "?", "STANDARD\nCRICKET\n2/15 ROUND"], None),
+        ]:
+            with patch("experiments.companion.header_frames.prepare_header_png", return_value=images), \
+                    patch("experiments.companion.header_frames._recognize_region", side_effect=texts):
+                reading, _ = recognize_png(b"png", "engine")
+            self.assertEqual(reading.mode, expected)
+            self.assertEqual(reading.round, 1)
+
+    def test_red_unchanged_primary_and_numeric_fallback(self):
+        images = HeaderImages(b"title", b"round", "red_header", b"enhanced")
+        with patch("experiments.companion.header_frames.prepare_header_png", return_value=images), \
+                patch("experiments.companion.header_frames._recognize_region",
+                      side_effect=["1/15 ROUND", "?", "1501"]) as recognize:
+            reading, _ = recognize_png(b"png", "engine")
+        self.assertEqual(reading.mode, "1501")
+        self.assertEqual([c.args for c in recognize.call_args_list],
+                         [(b"round","engine",7),(b"title","engine",6),(b"enhanced","engine",7)])
+
+    def test_complete_header_overrides_menu_color_hint(self):
+        with patch("experiments.companion.header_frames.prepare_header_png",
+                   return_value=HeaderImages(b"title", b"round", "menu_like")), \
+                patch("experiments.companion.header_frames._recognize_region",
+                      side_effect=["1/15 ROUND", "701"]):
+            reading, _ = recognize_png(b"png", "engine")
+        self.assertEqual(reading.mode, "701")
+        self.assertEqual(reading.layout_hint, "unknown")
+
+    def test_unknown_color_uses_text(self):
+        with patch("experiments.companion.header_frames.prepare_header_png",
+                   return_value=HeaderImages(b"title", b"round", "unknown")), \
+                patch("experiments.companion.header_frames._recognize_region",
+                      side_effect=["1/8 ROUND", "COUNT-UP"]):
+            reading, _ = recognize_png(b"png", "engine")
+        self.assertEqual(reading.mode, "COUNT-UP")
+        self.assertEqual(reading.round, 1)
 
     def test_stability(self):
         s = HeaderStability()

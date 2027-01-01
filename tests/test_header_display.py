@@ -1,7 +1,7 @@
 import unittest
 
 from experiments.companion.header_display import HeaderDisplay
-from experiments.companion.header_frames import HeaderStability, parse_header
+from experiments.companion.header_frames import GameHeader, HeaderStability, parse_header
 
 
 class HeaderDisplayTests(unittest.TestCase):
@@ -108,6 +108,17 @@ class HeaderDisplayTests(unittest.TestCase):
         self.assertEqual(self.display.view(2).header, self.a)
         self.assertNotIn("CHANGE通知", self.display.view(5).status)
         self.assertEqual(self.display.view(5).header, self.a)
+
+    def test_menu_like_does_not_show_game_or_flicker_once(self):
+        self.confirm()
+        menu = GameHeader(None, None, None, "menu_like")
+        self.observe(menu, 2)
+        self.assertEqual(self.display.view(2).header, self.a)
+        self.assertIn("メニュー候補", self.display.view(2).status)
+        self.observe(menu, 3)
+        self.assertIsNone(self.display.view(3).header)
+        self.observe(self.b, 4)
+        self.assertEqual(self.display.view(4).header, self.b)
 
     def test_reset_clears_everything(self):
         self.confirm()

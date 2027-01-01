@@ -70,6 +70,8 @@ class HeaderDisplay:
         self.elapsed_ms = None
         self.ocr_at = None
         self.change_at = None
+        self.layout_hint = "unknown"
+        self.menu_count = 0
 
     def _expire(self, now):
         previous = self.mode.value
@@ -86,6 +88,19 @@ class HeaderDisplay:
         self._expire(now)
         self.elapsed_ms = elapsed_ms
         self.ocr_at = now
+        self.layout_hint = reading.layout_hint
+        if reading.layout_hint == "menu_like" and not reading.complete:
+            self.menu_count += 1
+            if self.menu_count >= 2:
+                # Hide stale display after consecutive menu-like frames.
+                # Not a confirmed game-end event.
+                self.mode.clear()
+                self.round.clear()
+            else:
+                self.mode.gap()
+                self.round.gap()
+            return
+        self.menu_count = 0
         prev_mode = self.mode.value
         self.mode.observe(reading.mode, now)
         if prev_mode != self.mode.value:
@@ -104,6 +119,8 @@ class HeaderDisplay:
         self.round.gap()
         self.elapsed_ms = None
         self.ocr_at = None
+        self.layout_hint = "unknown"
+        self.menu_count = 0
 
     def board_change(self, now: float):
         self.change_at = now
@@ -115,6 +132,10 @@ class HeaderDisplay:
         header = GameHeader(mode, *r) if mode is not None or r[0] is not None else None
         if self.ocr_at is None or now - self.ocr_at >= self.HOLD_SECONDS:
             status = "新しいOCR結果待ち（画像転送の3分制限を確認）"
+        elif self.layout_hint == "menu_like":
+            status = "メニュー候補・ゲーム画面の認識待ち"
+            if header is not None:
+                status += "（直前の値を一時保持）"
         elif header is None:
             status = "OCR動作中・文字の認識待ち"
         elif self.mode.pending is not None:
@@ -132,7 +153,9 @@ class HeaderDisplay:
         else:
             status = "ゲーム名・ラウンド候補（再確認中）"
         if self.elapsed_ms is not None and self.ocr_at is not None:
-            status = f"PC OCR {self.elapsed_ms}ms　|　{status}"
+            profile = {"blue_header": "青帯/複数行OCR", "red_header": "赤帯/数字OCR",
+                       "menu_like": "メニュー候補", "unknown": "通常OCR"}.get(self.layout_hint, "通常OCR")
+            status = f"PC OCR {self.elapsed_ms}ms　|　{profile}　|　{status}"
         if self.change_at is not None and now - self.change_at < self.CHANGE_SECONDS:
             status += "　|　CHANGE通知（ボード）"
         return HeaderView(header, status)
