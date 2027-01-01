@@ -2,7 +2,12 @@
 
 目的は、購入済みのDARTSLIVE HOMEとPixel上の公式アプリを使いながら、独立した分析に必要なデータが取れるか確かめること。ゲーム本体・既存DB・公式アプリは変更しない。公式サーバーにも接続しない。
 
-## 1. 同時受信の試験（まずこれだけ）
+## 1. Pixel上の同時受信（ユーザーの希望する構成）
+2027-01-01: PCはダーツボードに直接接続しない。公式アプリをPixelの外部ディスプレイに表示しながら、同じPixel内の別GATTクライアントで通知を受け取る。専用試験アプリ [DartsLab Pixel Probe](../experiments/android-companion/README.md) を用意した。Android Studioで開き、同一端末内の通知共有とCSV保存を検証する。アプリのデコーダはJavaでテスト済み。APKビルド・実機は未確認。
+
+CSVをPCに移した場合、`python -m experiments.companion.read_pixel ファイル.csv` で確認できる。リアルタイム転送は同時受信を確認した後に実装する。
+
+### 旧案：PC直結の同時受信（今回の運用では行わない）
 
 公式アプリをPixelのデスクトップモードで起動し、所有ボードに接続。実機の公式ゲーム画面を表示してから、DartsLabフォルダのターミナル（既存 .venv）で以下を実行。
 
@@ -22,7 +27,7 @@ PCと公式アプリの両方で同じ3投とチェンジが確認できれば�
 
 別アプリからAndroidが共有するGATT接続を利用できる可能性がある。先に無償の [nRF Connect for Mobile](https://play.google.com/store/apps/details?id=no.nordicsemi.android.mcp) をインストールし、公式アプリを外部画面で起動したまま、スマホ側でnRF Connectを開く。ボードを検索、または接続済み/登録済み機器から選べる場合に接続し、CLIENTのCharacteristic `6e40fff6-b5a3-f393-e0a9-e50e24dcca9e` の通知を有効にする。公式アプリの表示も維持された状態で3投を試す。未知の値の書き込み、DFU、ファームウェア変更、他機器への接続はしない。
 
-- 成功: 次段階でAndroidの小型受信・転送アプリを作る（今回まだAPKは作らない）。
+- 成功: 次段階でAndroidの小型受信・転送アプリを作る（専用試験プロジェクトを利用。APKビルドは未検証）。
 - 失敗: 検索に出ないだけでは共有GATT不可とは断定できない。Androidの接続済みGATT機器を列挙する専用検証アプリを次に検討する。
 - 参考: [Android BLE通知API](https://developer.android.com/develop/connectivity/bluetooth/ble/transfer-ble-data) / [BluetoothManager](https://developer.android.com/reference/android/bluetooth/BluetoothManager)
 

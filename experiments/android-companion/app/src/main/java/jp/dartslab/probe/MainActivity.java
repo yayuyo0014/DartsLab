@@ -1,0 +1,225 @@
+package jp.dartslab.probe;
+
+import android.Manifest;
+import android.app.Activity;
+import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+
+/** Minimal test UI. The official app can remain on the Pixel's external display. */
+public final class MainActivity extends Activity {
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final List<BluetoothDevice> devices = new ArrayList<>();
+    private TextView status, count, log, listHint;
+    private Button refresh, start, stop, export;
+    private Spinner choice;
+    private File exportFile;
+    private static final int PERMISSION = 10, EXPORT = 11;
+
+    private final Runnable poll = new Runnable() {
+        @Override public void run() {
+            render();
+            ui.postDelayed(this, 250);
+        }
+    };
+
+    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(16), dp(16), dp(16));
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            v.setPadding(dp(16)+bars.left, dp(16)+bars.top, dp(16)+bars.right, dp(16)+bars.bottom);
+            return insets;
+        });
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.addView(root);
+        setContentView(scroll);
+        TextView title = text(root, "DartsLab Pixel Probe", 26);
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        text(root, "公式アプリは接続したまま、Pixelの既存Bluetooth接続から命中通知を取得します。", 14);
+        status = text(root, "", 16);
+        refresh = button(root, "接続済みの機器を更新", this::checkPermissionAndList);
+        listHint = text(root, "", 14);
+        choice = new Spinner(this);
+        root.addView(choice, new LinearLayout.LayoutParams(-1, dp(56)));
+        start = button(root, "通知だけ受信する", this::startProbe);
+        stop = button(root, "受信を停止", () -> startService(
+                new Intent(this, ProbeService.class).setAction(ProbeService.STOP)));
+        count = text(root, "", 20);
+        export = button(root, "最新CSVを書き出す", this::exportLatest);
+        TextView heading = text(root, "受信ログ（最新80件）", 18);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        log = text(root, "", 14);
+        log.setTypeface(Typeface.MONOSPACE);
+        if (state != null && state.containsKey("exportPath")) {
+            exportFile = new File(state.getString("exportPath"));
+        }
+        checkPermissionAndList();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (exportFile != null) out.putString("exportPath", exportFile.getAbsolutePath());
+    }
+
+    @Override protected void onStart() { super.onStart(); ui.post(poll); }
+    @Override protected void onStop() { ui.removeCallbacks(poll); super.onStop(); }
+
+    private TextView text(LinearLayout root, String value, int sp) {
+        TextView v = new TextView(this);
+        v.setText(value);
+        v.setTextSize(sp);
+        v.setPadding(0, dp(8), 0, dp(8));
+        root.addView(v, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return v;
+    }
+
+    private Button button(LinearLayout root, String label, Runnable action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setOnClickListener(v -> action.run());
+        root.addView(b, new LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return b;
+    }
+
+    private void checkPermissionAndList() {
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.POST_NOTIFICATIONS}, PERMISSION);
+        } else listConnected();
+    }
+
+    @Override public void onRequestPermissionsResult(int req, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(req, permissions, results);
+        if (req == PERMISSION) listConnected();
+    }
+
+    private void listConnected() {
+        devices.clear();
+        List<String> names = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            listHint.setText("付近のデバイスの権限が必要です");
+        } else {
+            try {
+                BluetoothManager manager = getSystemService(BluetoothManager.class);
+                for (BluetoothDevice d : manager.getConnectedDevices(BluetoothProfile.GATT)) {
+                    devices.add(d);
+                }
+                devices.sort(Comparator.comparing(d -> {
+                    String name = d.getName();
+                    return name != null && name.toUpperCase(java.util.Locale.ROOT).contains("DARTSLIVE") ? 0 : 1;
+                }));
+                for (BluetoothDevice d : devices) {
+                    String name = d.getName();
+                    names.add((name == null ? "名称不明" : name) + " / " + d.getAddress());
+                }
+                listHint.setText(devices.isEmpty()
+                        ? "接続済みGATTなし。公式アプリでボードに接続して更新してください。"
+                        : "自分のDARTSLIVE HOMEだけを選んでください。");
+            } catch (Exception e) {
+                devices.clear(); names.clear();
+                listHint.setText("機器一覧取得失敗: " + e.getMessage());
+            }
+        }
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, names);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        choice.setAdapter(adapter);
+        render();
+    }
+
+    private void startProbe() {
+        int index = choice.getSelectedItemPosition();
+        if (ProbeService.running || index < 0 || index >= devices.size()) return;
+        BluetoothDevice d = devices.get(index);
+        new android.app.AlertDialog.Builder(this)
+                .setMessage("選択した機器が自分のDARTSLIVE HOMEで、公式アプリから接続済みですか？")
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("はい、受信開始", (dialog, which) -> {
+                    try {
+                        startForegroundService(new Intent(this, ProbeService.class)
+                                .setAction(ProbeService.START)
+                                .putExtra(ProbeService.EXTRA_ADDRESS, d.getAddress()));
+                    } catch (Exception e) { toast("開始失敗: " + e.getMessage()); }
+                }).show();
+    }
+
+    private File newestFile() {
+        File[] files = new File(getFilesDir(), "probe").listFiles(
+                (dir, name) -> name.startsWith("pixel-") && name.endsWith(".csv"));
+        if (files == null || files.length == 0) return null;
+        return Arrays.stream(files).max(Comparator.comparingLong(File::lastModified)).orElse(null);
+    }
+
+    private void render() {
+        status.setText(ProbeService.status);
+        count.setText("命中 " + ProbeService.hits + "   /   CHANGE " + ProbeService.changes);
+        log.setText(ProbeService.recentText());
+        boolean active = ProbeService.running;
+        refresh.setEnabled(!active);
+        choice.setEnabled(!active);
+        start.setEnabled(!active && !devices.isEmpty());
+        stop.setEnabled(active);
+        export.setEnabled(!active && newestFile() != null);
+    }
+
+    private void exportLatest() {
+        if (ProbeService.running) return;
+        exportFile = newestFile();
+        if (exportFile == null) { toast("保存済みのログがありません"); return; }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("text/csv")
+                .putExtra(Intent.EXTRA_TITLE, exportFile.getName());
+        startActivityForResult(intent, EXPORT);
+    }
+
+    @Override protected void onActivityResult(int req, int result, Intent data) {
+        super.onActivityResult(req, result, data);
+        if (req != EXPORT || result != RESULT_OK || data == null || data.getData() == null
+                || exportFile == null) return;
+        File source = exportFile;
+        Uri target = data.getData();
+        new Thread(() -> {
+            try (FileInputStream in = new FileInputStream(source);
+                 OutputStream out = getContentResolver().openOutputStream(target, "w")) {
+                if (out == null) throw new java.io.IOException("保存先を開けません");
+                in.transferTo(out);
+                runOnUiThread(() -> toast("CSVを保存しました"));
+            } catch (Exception e) {
+                runOnUiThread(() -> toast("書き出し失敗: " + e.getMessage()));
+            }
+        }, "PixelProbeExport").start();
+    }
+
+    private void toast(String message) { Toast.makeText(this, message, Toast.LENGTH_LONG).show(); }
+}
