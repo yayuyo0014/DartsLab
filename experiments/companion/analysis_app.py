@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QTimer, QUrl, Qt
@@ -13,7 +14,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from app.core.events import EventKind
 from experiments.companion.analysis_runtime import AnalysisRuntime, Metrics
+from experiments.companion.header_display import HeaderDisplay
 from experiments.companion.header_frames import locate_tesseract
 
 STYLE = """
@@ -47,6 +50,7 @@ class AnalysisWindow(QMainWindow):
         self.settings = QSettings("DartsLab", "Analysis")
         self.engine_path = self.settings.value("tesseract", "", type=str) or None
         self.metrics = Metrics()
+        self.header_display = HeaderDisplay()
         self.runtime = None
         self.messages = queue.SimpleQueue()
         self.run_id = 0
@@ -159,6 +163,7 @@ class AnalysisWindow(QMainWindow):
         self.run_id += 1
         token = self.run_id
         self.metrics = Metrics()
+        self.header_display.reset()
         self.table.setRowCount(0)
         for key in self.values:
             self.values[key].setText("0" if key == "hits" else "—")
@@ -183,6 +188,10 @@ class AnalysisWindow(QMainWindow):
     def stop(self):
         if self.runtime:
             self.runtime.stop()
+            self.header_display.reset()
+            self.values["mode"].setText("—")
+            self.values["round"].setText("—")
+            self.header_status.setText("停止中")
             self.ble_status.setText("投球通知: 停止処理中")
             self.image_status.setText("画像転送: 停止処理中")
             self.stop_btn.setEnabled(False)
@@ -199,22 +208,26 @@ class AnalysisWindow(QMainWindow):
                 self.add_throw(value)
             elif kind == "header":
                 reading, confirmed, elapsed = value
-                self.values["mode"].setText(reading.mode or "不明")
-                r = f"{reading.round}/{reading.max_round}" if reading.round is not None else "—"
-                self.values["round"].setText(r)
-                self.header_status.setText(
-                    f"PC OCR {elapsed}ms　|　" + ("2回連続確認" if confirmed else "候補・未確定")
-                    + "　|　ゲームの開始/終了は未判定")
+                self.header_display.observe(reading, confirmed, elapsed, time.monotonic())
             elif kind == "header_clear":
-                self.values["mode"].setText("—")
-                self.values["round"].setText("—")
-                self.header_status.setText("公式ゲーム画面の新しい読み取りを待っています")
+                self.header_display.interrupted()
             elif kind == "ble":
                 self.ble_status.setText(value)
             elif kind == "image":
                 self.image_status.setText(value)
             elif kind in ("ocr", "engine"):
                 self.engine_status.setText(value)
+        if self.runtime and not self.runtime.stop_event.is_set():
+            view = self.header_display.view(time.monotonic())
+            header = view.header
+            mode = header.mode if header else "—"
+            round_text = f"{header.round}/{header.max_round}" if header else "—"
+            for key, value in (("mode", mode), ("round", round_text)):
+                if self.values[key].text() != value:
+                    self.values[key].setText(value)
+            status = view.status + "　|　ゲームの開始/終了は未判定"
+            if self.header_status.text() != status:
+                self.header_status.setText(status)
         if self.runtime and not any(t.is_alive() for t in self.runtime.threads):
             self.start_btn.setEnabled(not self.closing)
             self.stop_btn.setEnabled(False)
@@ -222,12 +235,18 @@ class AnalysisWindow(QMainWindow):
             self.ble_status.setText("投球通知: 停止中")
             self.image_status.setText("画像転送: 停止中")
             self.runtime = None
+            self.header_display.reset()
+            self.values["mode"].setText("—")
+            self.values["round"].setText("—")
+            self.header_status.setText("停止中")
             if self.closing:
                 self.close()
 
     def add_throw(self, reading):
         event = reading.event
         self.metrics.accept(reading)
+        if event.kind == EventKind.CHANGE:
+            self.header_display.board_change(time.monotonic())
         interval = "—" if reading.interval is None else f"{reading.interval:.3f}秒"
         if reading.interval is not None and reading.interval >= 10:
             interval += "（除外）"
