@@ -3,9 +3,9 @@
 目的は、購入済みのDARTSLIVE HOMEとPixel上の公式アプリを使いながら、独立した分析に必要なデータが取れるか確かめること。ゲーム本体・既存DB・公式アプリは変更しない。公式サーバーにも接続しない。
 
 ## 1. Pixel上の同時受信（ユーザーの希望する構成）
-2027-01-01: PCはダーツボードに直接接続しない。公式アプリをPixelの外部ディスプレイに表示しながら、同じPixel内の別GATTクライアントで通知を受け取る。専用試験アプリ [DartsLab Pixel Probe](../experiments/android-companion/README.md) を用意した。Android Studioで開き、同一端末内の通知共有とCSV保存を検証する。アプリのデコーダはJavaでテスト済み。APKビルド・実機は未確認。
+2027-01-01: PCはダーツボードに直接接続しない。公式アプリをPixelの外部ディスプレイに表示しながら、同じPixel内の別GATTクライアントで通知を受け取る。専用試験アプリ [DartsLab Pixel Probe](../experiments/android-companion/README.md) を用意した。Android Studioで開き、同一端末内の通知共有とCSV保存を検証する。v0.1についてユーザーのPixelで命中・チェンジ・バックグラウンド受信・CSV書き出しに成功。公式アプリを先に接続してからProbeを開始する。
 
-CSVをPCに移した場合、`python -m experiments.companion.read_pixel ファイル.csv` で確認できる。リアルタイム転送は同時受信を確認した後に実装する。
+CSVをPCに移した場合、`python -m experiments.companion.read_pixel ファイル.csv` で確認できる。v0.2にUSB/ADBによるリアルタイム転送を追加。PCで `python -m experiments.companion.receive_pixel` を起動する。スマホ側の待受は127.0.0.1のみ、連番とセッションIDで再接続時の重複を除外する。Javaのループバック送信、Pythonの受信、両者の実TCP結合テスト成功。v0.2のAndroid APKビルド・実機USB転送は未確認。
 
 ### 旧案：PC直結の同時受信（今回の運用では行わない）
 

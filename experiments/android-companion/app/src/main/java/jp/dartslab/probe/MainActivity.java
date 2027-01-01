@@ -34,7 +34,7 @@ import java.util.List;
 public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> devices = new ArrayList<>();
-    private TextView status, count, log, listHint;
+    private TextView status, liveStatus, count, log, listHint;
     private Button refresh, start, stop, export;
     private Spinner choice;
     private File exportFile;
@@ -67,6 +67,7 @@ public final class MainActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         text(root, "公式アプリは接続したまま、Pixelの既存Bluetooth接続から命中通知を取得します。", 14);
         status = text(root, "", 16);
+        liveStatus = text(root, "", 14);
         refresh = button(root, "接続済みの機器を更新", this::checkPermissionAndList);
         listHint = text(root, "", 14);
         choice = new Spinner(this);
@@ -183,6 +184,7 @@ public final class MainActivity extends Activity {
 
     private void render() {
         status.setText(ProbeService.status);
+        liveStatus.setText(ProbeService.liveStatus);
         count.setText("命中 " + ProbeService.hits + "   /   CHANGE " + ProbeService.changes);
         log.setText(ProbeService.recentText());
         boolean active = ProbeService.running;

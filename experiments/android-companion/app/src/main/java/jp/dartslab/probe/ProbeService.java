@@ -43,11 +43,13 @@ public final class ProbeService extends Service {
     static volatile boolean running = false;
     static volatile String status = "公式アプリで接続してから機器一覧を更新してください";
     static volatile int hits = 0, changes = 0;
+    static volatile String liveStatus = "PC転送未開始";
     private static final ArrayDeque<String> recent = new ArrayDeque<>();
     private HandlerThread thread;
     private Handler worker;
     private BluetoothGatt gatt;
     private BufferedWriter output;
+    private LiveStream live;
     private boolean subscribed;
     private boolean closing;
     private long sequence;
@@ -92,6 +94,7 @@ public final class ProbeService extends Service {
         }
         running = true;
         status = "接続中の機器を確認しています";
+        liveStatus = "PC転送準備中";
         hits = changes = 0;
         synchronized (recent) { recent.clear(); }
         PendingIntent open = PendingIntent.getActivity(this, 0,
@@ -128,6 +131,8 @@ public final class ProbeService extends Service {
             output = new BufferedWriter(new FileWriter(file));
             output.write("sequence,utc_epoch_ms,elapsed_realtime_ns,kind,segment,raw_hex\n");
             output.flush();
+            live = new LiveStream(8765, 512, message -> liveStatus = message);
+            live.start();
             status = "Pixel上の既存GATT接続へ登録中";
             gatt = device.connectGatt(this, false, callback, BluetoothDevice.TRANSPORT_LE,
                     BluetoothDevice.PHY_LE_1M_MASK, worker);
@@ -188,6 +193,7 @@ public final class ProbeService extends Service {
                         + "," + decoded.segment + "," + raw + "\n");
                 output.flush();
             } catch (IOException e) { finish("保存失敗: " + e.getMessage()); return; }
+            if (live != null) live.publish(sequence, epoch, tick, decoded, raw);
             if ("hit".equals(decoded.kind)) hits++;
             if ("change".equals(decoded.kind)) changes++;
             append(Instant.ofEpochMilli(epoch).toString() + "  "
@@ -196,6 +202,8 @@ public final class ProbeService extends Service {
     };
 
     private void release() {
+        if (live != null) { live.close(); live = null; }
+        liveStatus = "PC転送停止";
         BluetoothGatt client = gatt;
         gatt = null;
         if (client != null) {
