@@ -33,7 +33,7 @@ final class HeaderCropStream implements AutoCloseable {
     }
 
     private final int port;
-    private volatile boolean closed, connected;
+    private volatile boolean closed, connected, listenerFailed;
     private volatile ServerSocket listener;
     private volatile Socket client;
     private volatile int boundPort = -1;
@@ -44,6 +44,7 @@ final class HeaderCropStream implements AutoCloseable {
     int boundPort() { return boundPort; }
     boolean connected() { return connected && !closed; }
     String status() { return status; }
+    boolean listenerFailed() { return listenerFailed; }
 
     void start() {
         Thread t = new Thread(this::run, "DartsLabHeaderCropStream");
@@ -80,7 +81,10 @@ final class HeaderCropStream implements AutoCloseable {
                 }
             }
         } catch (IOException e) {
-            if (!closed) status = "画像転送待受失敗";
+            if (!closed) {
+                status = "画像転送待受失敗";
+                listenerFailed = true;
+            }
         } finally { listener = null; }
     }
 

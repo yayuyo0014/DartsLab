@@ -34,7 +34,7 @@ public final class HeaderOcrProbeService extends AccessibilityService {
     static boolean connected() { return instance != null; }
     static boolean inspecting() {
         HeaderOcrProbe.Session s = session;
-        return s != null && s.active(SystemClock.elapsedRealtime());
+        return s != null && s.active();
     }
     static String report() {
         HeaderOcrProbe.Session s = session;
@@ -43,11 +43,12 @@ public final class HeaderOcrProbeService extends AccessibilityService {
                 + (s == null ? "検証は開始していません" : s.report(SystemClock.elapsedRealtime()));
     }
 
-    static boolean startInspection() {
+    static boolean startInspection(int pollMs) {
         HeaderOcrProbeService service = instance;
         if (!supported() || service == null || service.worker == null) return false;
         stopInspection();
-        HeaderOcrProbe.Session next = new HeaderOcrProbe.Session(SystemClock.elapsedRealtime(), new HeaderCropStream(HeaderCropStream.PORT));
+        HeaderOcrProbe.Session next = new HeaderOcrProbe.Session(SystemClock.elapsedRealtime(), pollMs,
+                new HeaderCropStream(HeaderCropStream.PORT));
         next.stream.start();
         session = next;
         if (!service.worker.post(() -> service.poll(next))) { next.stop(); return false; }
@@ -76,7 +77,7 @@ public final class HeaderOcrProbeService extends AccessibilityService {
     }
 
     private boolean active(HeaderOcrProbe.Session s) {
-        return instance == this && session == s && s.active(SystemClock.elapsedRealtime());
+        return instance == this && session == s && s.active();
     }
 
     private static final class Target {
@@ -119,24 +120,28 @@ public final class HeaderOcrProbeService extends AccessibilityService {
         if (!active(s)) { s.stop(); return; }
         Handler h = worker;
         if (h == null) return;
+        if (s.stream.listenerFailed()) {
+            s.failed("画像転送待受失敗（停止して再開してください）", true);
+            return;
+        }
         if (!s.stream.connected()) {
-            s.waiting(SystemClock.elapsedRealtime(), "PC解析アプリの画像受信待ち");
+            s.waiting("PC解析アプリの画像受信待ち（撮影なし）");
         } else if (!busy.get()) {
             try {
                 Target target = findTarget();
                 if (target == null) {
-                    s.waiting(SystemClock.elapsedRealtime(), "公式ウィンドウが見つからないか複数あります");
+                    s.waiting("公式ウィンドウが見つからないか複数あります");
                 } else if (busy.compareAndSet(false, true)) {
                     long began = SystemClock.elapsedRealtime();
-                    s.attempt(began);
+                    s.attempt();
                     requestScreenshot(s, target, began, callbackExecutor(h));
                 }
             } catch (RuntimeException e) {
                 busy.set(false);
-                s.failed(SystemClock.elapsedRealtime(), "画面取得の準備に失敗", false);
+                s.failed("画面取得の準備に失敗", false);
             }
         }
-        if (active(s)) h.postDelayed(() -> poll(s), HeaderOcrProbe.POLL_MS);
+        if (active(s)) h.postDelayed(() -> poll(s), s.pollMs);
         else s.stop();
     }
 
@@ -154,14 +159,14 @@ public final class HeaderOcrProbeService extends AccessibilityService {
                     try {
                         if (active(s)) {
                             boolean secure = errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW;
-                            s.failed(SystemClock.elapsedRealtime(), secure
+                            s.failed(secure
                                     ? "保護画面のため取得不可" : "ウィンドウ撮影失敗 (code " + errorCode + ")", secure);
                         }
                     } finally { busy.set(false); }
                 }
             });
         } catch (RuntimeException e) {
-            if (active(s)) s.failed(SystemClock.elapsedRealtime(), "ウィンドウ撮影を開始できません", false);
+            if (active(s)) s.failed("ウィンドウ撮影を開始できません", false);
             busy.set(false);
         }
     }
@@ -177,11 +182,11 @@ public final class HeaderOcrProbeService extends AccessibilityService {
             if (hardware == null) throw new IllegalStateException("bitmap");
             int width = hardware.getWidth(), height = hardware.getHeight();
             if (width <= height) {
-                s.failed(SystemClock.elapsedRealtime(), "横長ゲーム画面ではないため取得を中止", false);
+                s.failed("横長ゲーム画面ではないため取得を中止", false);
                 return;
             }
             if ((long) width * height > 12_000_000L) {
-                s.failed(SystemClock.elapsedRealtime(), "ウィンドウが大きすぎます（解像度を下げて再試験）", true);
+                s.failed("ウィンドウが大きすぎます（解像度を下げて再試験）", true);
                 return;
             }
             // Full screenshot exists transiently in memory only. Copy for software cropping.
@@ -200,16 +205,16 @@ public final class HeaderOcrProbeService extends AccessibilityService {
             if (!crop.compress(Bitmap.CompressFormat.PNG, 100, bytes)) throw new IllegalStateException("png");
             byte[] png = bytes.toByteArray();
             if (png.length > HeaderCropStream.MAX_PNG) {
-                s.failed(SystemClock.elapsedRealtime(), "切り抜き画像が大きすぎます", false);
+                s.failed("切り抜き画像が大きすぎます", false);
                 return;
             }
             if (!active(s)) return;
             boolean queued = s.stream.publish(new HeaderCropStream.Frame(++sequence, epoch, tick,
                     target.displayId, width, height, outW, outH, png));
-            s.result(SystemClock.elapsedRealtime(), target.displayId, width, height, outW, outH,
+            s.result(target.displayId, width, height, outW, outH,
                     SystemClock.elapsedRealtime() - began, queued);
         } catch (RuntimeException e) {
-            if (active(s)) s.failed(SystemClock.elapsedRealtime(), "切り抜きまたは画像転送準備に失敗", false);
+            if (active(s)) s.failed("切り抜きまたは画像転送準備に失敗", false);
         } finally {
             if (software != null) software.recycle();
             if (hardware != null) hardware.recycle();

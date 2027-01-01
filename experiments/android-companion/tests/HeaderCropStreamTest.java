@@ -2,6 +2,8 @@ package jp.dartslab.probe;
 
 import java.io.DataInputStream;
 import java.net.Socket;
+import java.net.ServerSocket;
+import java.net.InetAddress;
 import java.util.Arrays;
 
 public final class HeaderCropStreamTest {
@@ -12,7 +14,7 @@ public final class HeaderCropStreamTest {
         return new HeaderCropStream.Frame(seq, 12345, 67890, 66, 1920, 1080, 404, 157, new byte[] {1,2,3});
     }
     private static void waitFor(java.util.function.BooleanSupplier condition) throws Exception {
-        for (int i = 0; i < 100 && !condition.getAsBoolean(); i++) Thread.sleep(20);
+        for (int i = 0; i < 350 && !condition.getAsBoolean(); i++) Thread.sleep(20);
         check(condition.getAsBoolean());
     }
     public static void main(String[] args) throws Exception {
@@ -32,7 +34,25 @@ public final class HeaderCropStreamTest {
                 check(Arrays.equals(in.readNBytes(3), new byte[] {1,2,3}));
                 check(Arrays.equals(in.readNBytes(48), new byte[48]));
             }
+            waitFor(() -> !stream.connected());
+            check(!stream.publish(frame(3)));
+            // The continuous session waits after disconnection and can resume.
+            try (Socket socket = new Socket("127.0.0.1", stream.boundPort());
+                 DataInputStream in = new DataInputStream(socket.getInputStream())) {
+                socket.setSoTimeout(4000);
+                check(in.readInt() == HeaderCropStream.MAGIC);
+                waitFor(stream::connected);
+                check(stream.publish(frame(4)));
+                check(in.readLong() == 4);
+            }
         }
-        System.out.println("Crop stream: localhost handshake, metadata, payload, heartbeat, close OK");
+        // A bind failure is terminal instead of waiting forever.
+        try (ServerSocket occupied = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+             HeaderCropStream blocked = new HeaderCropStream(occupied.getLocalPort())) {
+            blocked.start();
+            waitFor(blocked::listenerFailed);
+            check(!blocked.connected());
+        }
+        System.out.println("Crop stream: localhost handshake, metadata, payload, heartbeat, disconnect/reconnect, bind failure, close OK");
     }
 }

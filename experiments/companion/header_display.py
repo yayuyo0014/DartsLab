@@ -131,7 +131,7 @@ class HeaderDisplay:
         r = self.round.value or (None, None)
         header = GameHeader(mode, *r) if mode is not None or r[0] is not None else None
         if self.ocr_at is None or now - self.ocr_at >= self.HOLD_SECONDS:
-            status = "新しいOCR結果待ち（画像転送の3分制限を確認）"
+            status = "新しいOCR結果待ち（Pixelの画像転送状態を確認）"
         elif self.layout_hint == "menu_like":
             status = "メニュー候補・ゲーム画面の認識待ち"
             if header is not None:
