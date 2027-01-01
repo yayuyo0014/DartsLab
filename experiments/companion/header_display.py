@@ -12,8 +12,51 @@ class HeaderView:
     status: str
 
 
+class _Field:
+    """Show the first valid candidate; debounce changes, not initial visibility."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.value = None
+        self.seen_at = None
+        self.confirmed = False
+        self.pending = None
+        self.latest = None
+
+    def expire(self, now, hold):
+        if self.seen_at is not None and now - self.seen_at >= hold:
+            self.clear()
+
+    def gap(self):
+        self.latest = None
+        self.pending = None
+
+    def observe(self, value, now):
+        self.latest = value
+        if value is None:
+            self.gap()
+        elif self.value is None:
+            self.value, self.seen_at = value, now
+            self.confirmed = False
+            self.pending = None
+        elif value == self.value:
+            self.seen_at = now
+            self.confirmed = True
+            self.pending = None
+        elif value == self.pending:
+            self.value, self.seen_at = value, now
+            self.confirmed = True
+            self.pending = None
+        else:
+            self.pending = value
+
+    @property
+    def current(self):
+        return self.value is not None and self.latest == self.value
+
+
 class HeaderDisplay:
-    # Keep a confirmed snapshot through brief animation/transfer gaps.
     # These are display thresholds, NOT game/round transition rules.
     HOLD_SECONDS = 8.0
     CHANGE_SECONDS = 3.0
@@ -22,40 +65,73 @@ class HeaderDisplay:
         self.reset()
 
     def reset(self):
-        self.header = None
-        self.confirmed_at = None
-        self.latest_confirmed = False
+        self.mode = _Field()
+        self.round = _Field()
         self.elapsed_ms = None
+        self.ocr_at = None
         self.change_at = None
+
+    def _expire(self, now):
+        previous = self.mode.value
+        self.mode.expire(now, self.HOLD_SECONDS)
+        if previous is not None and self.mode.value is None:
+            # Do not associate a stale round with an unknown/new mode.
+            self.round.clear()
+        self.round.expire(now, self.HOLD_SECONDS)
 
     def observe(self, reading: GameHeader, confirmed: GameHeader | None,
                 elapsed_ms: int, now: float):
+        # Full-header confirmation is still recorded by the OCR worker.
+        # Presentation uses independent field confidence instead.
+        self._expire(now)
         self.elapsed_ms = elapsed_ms
-        self.latest_confirmed = confirmed == reading and reading.complete
-        if self.latest_confirmed:
-            self.header = reading
-            self.confirmed_at = now
+        self.ocr_at = now
+        prev_mode = self.mode.value
+        self.mode.observe(reading.mode, now)
+        if prev_mode != self.mode.value:
+            self.round.clear()
+        round_value = ((reading.round, reading.max_round)
+                       if reading.round is not None and reading.max_round is not None else None)
+        if reading.mode == self.mode.value:
+            self.round.observe(round_value, now)
+        else:
+            # Missing or conflicting title must not move the displayed
+            # round of a previously recognized game.
+            self.round.gap()
 
     def interrupted(self):
-        # A missing frame or OCR error may be temporary. Do not refresh the
-        # last-confirmed timestamp or turn a gap into a game end event.
-        self.latest_confirmed = False
+        self.mode.gap()
+        self.round.gap()
         self.elapsed_ms = None
+        self.ocr_at = None
 
     def board_change(self, now: float):
         self.change_at = now
 
     def view(self, now: float) -> HeaderView:
-        fresh = (self.confirmed_at is not None
-                 and now - self.confirmed_at < self.HOLD_SECONDS)
-        header = self.header if fresh else None
-        if header is None:
-            status = "ゲーム画面の認識待ち（2回連続確認）"
-        elif self.latest_confirmed:
+        self._expire(now)
+        mode = self.mode.value
+        r = self.round.value or (None, None)
+        header = GameHeader(mode, *r) if mode is not None or r[0] is not None else None
+        if self.ocr_at is None or now - self.ocr_at >= self.HOLD_SECONDS:
+            status = "新しいOCR結果待ち（画像転送の3分制限を確認）"
+        elif header is None:
+            status = "OCR動作中・文字の認識待ち"
+        elif self.mode.pending is not None:
+            status = f"直前の値を保持中・ゲーム名候補 {self.mode.pending} を再確認中"
+        elif ((mode is not None and not self.mode.current)
+              or (r[0] is not None and not self.round.current)):
+            status = "直前の読み取り値を表示中・再認識待ち"
+        elif mode is None:
+            status = "ラウンド候補・ゲーム名の認識待ち"
+        elif r[0] is None:
+            status = "ゲーム名確認済み" if self.mode.confirmed else "ゲーム名候補"
+            status += "・ラウンドの認識待ち"
+        elif self.mode.confirmed and self.round.confirmed:
             status = "ゲーム画面を確認済み"
         else:
-            status = "直前の確認値を表示中・再認識待ち"
-        if self.elapsed_ms is not None and fresh:
+            status = "ゲーム名・ラウンド候補（再確認中）"
+        if self.elapsed_ms is not None and self.ocr_at is not None:
             status = f"PC OCR {self.elapsed_ms}ms　|　{status}"
         if self.change_at is not None and now - self.change_at < self.CHANGE_SECONDS:
             status += "　|　CHANGE通知（ボード）"

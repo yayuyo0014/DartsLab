@@ -220,8 +220,9 @@ class AnalysisWindow(QMainWindow):
         if self.runtime and not self.runtime.stop_event.is_set():
             view = self.header_display.view(time.monotonic())
             header = view.header
-            mode = header.mode if header else "—"
-            round_text = f"{header.round}/{header.max_round}" if header else "—"
+            mode = header.mode if header and header.mode is not None else "—"
+            round_text = (f"{header.round}/{header.max_round}"
+                          if header and header.round is not None else "—")
             for key, value in (("mode", mode), ("round", round_text)):
                 if self.values[key].text() != value:
                     self.values[key].setText(value)

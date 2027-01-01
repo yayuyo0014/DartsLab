@@ -20,11 +20,54 @@ class HeaderDisplayTests(unittest.TestCase):
         self.observe(self.a, 0)
         self.observe(self.a, 1)
 
-    def test_initial_requires_confirmation(self):
+    def test_initial_candidate_is_visible_before_confirmation(self):
         self.observe(self.a, 0)
-        self.assertIsNone(self.display.view(0).header)
+        self.assertEqual(self.display.view(0).header, self.a)
+        self.assertIn("候補", self.display.view(0).status)
         self.observe(self.a, 1)
         self.assertEqual(self.display.view(1).header, self.a)
+
+    def test_title_visible_when_round_ocr_fails(self):
+        for title in ("701", "STANDARD CRICKET", "COUNT-UP"):
+            self.display.reset()
+            partial = parse_header(title)
+            self.observe(partial, 0)
+            self.assertEqual(self.display.view(0).header, partial)
+            for now in (1, 4, 8, 12):
+                self.observe(partial, now)
+                self.assertEqual(self.display.view(now).header, partial)
+                self.assertIn("ラウンドの認識待ち", self.display.view(now).status)
+            self.assertIn("ゲーム名確認済み", self.display.view(12).status)
+
+    def test_round_partial_does_not_hide_mode(self):
+        self.confirm()
+        self.observe(parse_header("701"), 2)
+        self.assertEqual(self.display.view(2).header, self.a)
+        self.observe(parse_header("701"), 8)
+        self.assertEqual(self.display.view(9).header, parse_header("701"))
+
+    def test_new_mode_can_be_detected_without_round(self):
+        self.confirm()
+        c = parse_header("STANDARD CRICKET")
+        self.observe(c, 2)
+        self.assertEqual(self.display.view(2).header, self.a)
+        self.observe(c, 3)
+        self.assertEqual(self.display.view(3).header, c)
+        self.assertIsNone(self.display.view(3).header.round)
+
+    def test_round_only_without_mode(self):
+        reading = parse_header("2/15 ROUND")
+        self.observe(reading, 0)
+        self.assertEqual(self.display.view(0).header, reading)
+        self.observe(self.a, 1)
+        self.assertEqual(self.display.view(1).header, self.a)
+
+    def test_no_frames_vs_unrecognized_ocr(self):
+        self.assertIn("新しいOCR結果待ち", self.display.view(0).status)
+        self.observe(self.blank, 1)
+        self.assertIn("OCR動作中", self.display.view(1).status)
+        self.display.interrupted()
+        self.assertIn("新しいOCR結果待ち", self.display.view(2).status)
 
     def test_blank_and_round_transition_does_not_flicker(self):
         self.confirm()
