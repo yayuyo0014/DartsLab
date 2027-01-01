@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.ArrayAdapter;
@@ -34,8 +35,8 @@ import java.util.List;
 public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> devices = new ArrayList<>();
-    private TextView status, liveStatus, count, log, listHint;
-    private Button refresh, start, stop, export;
+    private TextView status, liveStatus, count, log, listHint, gameTextStatus;
+    private Button refresh, start, stop, export, startGameText, stopGameText;
     private Spinner choice;
     private File exportFile;
     private static final int PERMISSION = 10, EXPORT = 11;
@@ -77,6 +78,28 @@ public final class MainActivity extends Activity {
                 new Intent(this, ProbeService.class).setAction(ProbeService.STOP)));
         count = text(root, "", 20);
         export = button(root, "最新CSVを書き出す", this::exportLatest);
+        TextView gameHeading = text(root, "ゲーム名取得テスト", 18);
+        gameHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        text(root, "文字情報だけを3分間検証します。公式アプリのゲーム選択・開始を試してください。画像・個人情報の記録、PCへの送信はしません。", 14);
+        button(root, "ユーザー補助の設定を開く", () ->
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        startGameText = button(root, "文字情報の検証開始（3分）", () -> {
+            if (!GameTextProbeService.startInspection()) toast("ユーザー補助を有効にしてください");
+            render();
+        });
+        stopGameText = button(root, "検証を停止", () -> {
+            GameTextProbeService.stopInspection();
+            render();
+        });
+        button(root, "検証結果を消去", () -> {
+            GameTextProbeService.clearInspection();
+            render();
+        });
+        button(root, "ユーザー補助を無効化", () -> {
+            GameTextProbeService.disableInspectionService();
+            render();
+        });
+        gameTextStatus = text(root, "", 14);
         TextView heading = text(root, "受信ログ（最新80件）", 18);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         log = text(root, "", 14);
@@ -193,6 +216,11 @@ public final class MainActivity extends Activity {
         start.setEnabled(!active && !devices.isEmpty());
         stop.setEnabled(active);
         export.setEnabled(!active && newestFile() != null);
+        boolean inspecting = GameTextProbeService.inspecting();
+        startGameText.setEnabled(GameTextProbeService.connected() && !inspecting);
+        stopGameText.setEnabled(inspecting);
+        String report = GameTextProbeService.report();
+        if (!report.contentEquals(gameTextStatus.getText())) gameTextStatus.setText(report);
     }
 
     private void exportLatest() {

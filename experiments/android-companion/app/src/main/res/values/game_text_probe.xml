@@ -1,0 +1,4 @@
+<resources>
+    <string name="game_text_probe_name">DartsLab ゲーム名取得テスト</string>
+    <string name="game_text_probe_description">手動で開始した3分間だけDARTSLIVE HOMEの公開UI文字からゲーム名候補を検証します。画面撮影・操作・他アプリの文字収集・ファイル保存・送信はしません。</string>
+</resources>

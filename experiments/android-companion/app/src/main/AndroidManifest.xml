@@ -17,5 +17,14 @@
         </activity>
         <service android:name=".ProbeService" android:exported="false"
             android:foregroundServiceType="connectedDevice"/>
+        <service android:name=".GameTextProbeService"
+            android:label="@string/game_text_probe_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/game_text_probe"/>
+        </service>
     </application>
 </manifest>
