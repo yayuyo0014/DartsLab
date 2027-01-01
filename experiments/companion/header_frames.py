@@ -111,6 +111,64 @@ def parse_header(text: str) -> GameHeader:
     return GameHeader(mode, r, n)
 
 
+def parse_regions(title_text: str, round_text: str) -> GameHeader:
+    """Keep the game title and round strip independent; never guess a numeric mode."""
+    if max(len(title_text), len(round_text)) > 500:
+        return GameHeader(None, None, None)
+    title = unicodedata.normalize("NFKC", title_text).strip()
+    strip = unicodedata.normalize("NFKC", round_text).upper().strip()
+    match = _ROUND.search(strip)
+    r = n = None
+    if match:
+        a, b = map(int, match.groups())
+        if a <= b:
+            r, n = a, b
+    return GameHeader(_mode(title), r, n)
+
+
+def header_regions(width: int, height: int):
+    """Return (x, y, width, height) relative to the phone's cropped header."""
+    right, middle, bottom = round(width * .96), round(height * .64), round(height * .96)
+    if not (0 < right <= width and 0 < middle < bottom <= height):
+        raise ValueError("OCR画像のサイズが小さすぎます")
+    return (0, 0, right, middle), (0, middle, right, bottom - middle)
+
+
+def split_header_png(png: bytes) -> tuple[bytes, bytes]:
+    """Crop in memory. Use the existing PySide6 dependency in the desktop app."""
+    try:
+        from PySide6.QtCore import QByteArray, QBuffer, QIODevice
+        from PySide6.QtGui import QImage
+    except ImportError:
+        # Also allow headless OCR tests in environments with Pillow but no Qt.
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(png)) as image:
+            output = []
+            for x, y, w, h in header_regions(*image.size):
+                buffer = BytesIO()
+                image.crop((x, y, x+w, y+h)).save(buffer, format="PNG")
+                output.append(buffer.getvalue())
+        return output[0], output[1]
+
+    image = QImage.fromData(png, "PNG")
+    if image.isNull():
+        raise ValueError("OCR画像を読み込めません")
+    output = []
+    for x, y, w, h in header_regions(image.width(), image.height()):
+        data = QByteArray()
+        buffer = QBuffer(data)
+        if not buffer.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise RuntimeError("OCR画像バッファを開けません")
+        try:
+            if not image.copy(x, y, w, h).save(buffer, "PNG"):
+                raise RuntimeError("OCR画像の切り抜きに失敗しました")
+        finally:
+            buffer.close()
+        output.append(bytes(data))
+    return output[0], output[1]
+
+
 class HeaderStability:
     """Two adjacent equal readings are evidence, not a game start/finish decision."""
     def __init__(self):
@@ -161,12 +219,20 @@ def check_tesseract(engine: str):
         raise RuntimeError("Tesseractの英語認識データengが利用できません")
 
 
-def recognize_png(png: bytes, engine: str) -> tuple[GameHeader, int]:
-    """Pipe PNG into Tesseract; do not create temporary image or text files."""
-    start = time.monotonic()
-    result = subprocess.run([engine, "stdin", "stdout", "-l", "eng", "--psm", "6"],
-                            input=png, capture_output=True, timeout=6, **no_console())
+def _recognize_region(png: bytes, engine: str, psm: int) -> str:
+    env = dict(os.environ)
+    env.setdefault("OMP_THREAD_LIMIT", "1")
+    result = subprocess.run([engine, "stdin", "stdout", "-l", "eng", "--psm", str(psm)],
+                            input=png, capture_output=True, timeout=6, env=env, **no_console())
     if result.returncode:
         raise RuntimeError("Tesseract OCRに失敗しました。英語データengの導入を確認してください。")
-    text = result.stdout.decode("utf-8", errors="replace")
-    return parse_header(text), round((time.monotonic() - start) * 1000)
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+def recognize_png(png: bytes, engine: str) -> tuple[GameHeader, int]:
+    """Recognize the differently sized title and round text in separate passes."""
+    start = time.monotonic()
+    title, round_strip = split_header_png(png)
+    reading = parse_regions(_recognize_region(title, engine, 6),
+                            _recognize_region(round_strip, engine, 7))
+    return reading, round((time.monotonic() - start) * 1000)

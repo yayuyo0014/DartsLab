@@ -253,7 +253,7 @@ class AnalysisRuntime:
                     frame_epoch, frame_sequence = frame.epoch_ms, frame.sequence
                     try:
                         reading, elapsed = recognize_png(frame.png, self.engine)
-                    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
                         consecutive_errors += 1
                         self.stability.reset()
                         self._status("ocr", f"OCRエラー: {exc}")
