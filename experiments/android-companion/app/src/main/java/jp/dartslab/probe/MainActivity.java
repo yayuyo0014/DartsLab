@@ -6,6 +6,8 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.Intent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -80,16 +82,23 @@ public final class MainActivity extends Activity {
         export = button(root, "最新CSVを書き出す", this::exportLatest);
         TextView gameHeading = text(root, "ゲーム名取得テスト", 18);
         gameHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        text(root, "文字情報だけを3分間検証します。公式アプリのゲーム選択・開始を試してください。画像・個人情報の記録、PCへの送信はしません。", 14);
+        text(root, "文字情報・ボタンID・クリックイベントを3分間検証します。公式アプリのゲーム選択・開始を試してください。画像・個人情報の記録、PCへの送信はしません。", 14);
         button(root, "ユーザー補助の設定を開く", () ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        startGameText = button(root, "文字情報の検証開始（3分）", () -> {
+        startGameText = button(root, "ボタンIDの検証開始（3分）", () -> {
             if (!GameTextProbeService.startInspection()) toast("ユーザー補助を有効にしてください");
             render();
         });
         stopGameText = button(root, "検証を停止", () -> {
             GameTextProbeService.stopInspection();
             render();
+        });
+        button(root, "検証結果をコピー", () -> {
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("DartsLab UI検証", GameTextProbeService.report()));
+                toast("検証結果をコピーしました");
+            }
         });
         button(root, "検証結果を消去", () -> {
             GameTextProbeService.clearInspection();

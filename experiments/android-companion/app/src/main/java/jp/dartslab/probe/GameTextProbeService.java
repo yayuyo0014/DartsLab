@@ -12,16 +12,20 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Optional, bounded UI semantics experiment. No screen capture or injected actions. */
 public final class GameTextProbeService extends AccessibilityService {
     private static final int MAX_NODES = 200;
     private static final int MAX_DEPTH = 30;
+    private static final int MAX_STRUCTURES = 16;
+    private static final int MAX_PENDING_EVENTS = 8;
     private static final long INTERVAL_MS = 1500;
     private static volatile GameTextProbeService instance;
     private static volatile GameLabelProbe.Session session;
     private HandlerThread workerThread;
     private Handler worker;
+    private final AtomicInteger pendingEvents = new AtomicInteger();
 
     static boolean connected() { return instance != null; }
     static boolean inspecting() {
@@ -108,8 +112,14 @@ public final class GameTextProbeService extends AccessibilityService {
                 summary.append("display ").append(displays.keyAt(i))
                         .append(": ノード ").append(stats.nodes)
                         .append(" / 文字あり ").append(stats.textNodes)
+                        .append(" / IDあり ").append(stats.idNodes)
+                        .append(" / click可能 ").append(stats.clickableNodes)
                         .append(" / 候補 ").append(stats.candidates.isEmpty() ? "なし" : String.join(", ", stats.candidates));
-                if (stats.limited) summary.append("（上限あり）");
+                if (stats.limited) summary.append("（探索上限あり）");
+                if (!stats.structures.isEmpty()) {
+                    summary.append("\n  ").append(String.join("\n  ", stats.structures));
+                    if (stats.structuresLimited) summary.append("\n  （構造表示上限あり）");
+                }
             }
         }
         if (active(current)) current.scan(SystemClock.elapsedRealtime(), displays.size(), nullRoots,
@@ -117,8 +127,9 @@ public final class GameTextProbeService extends AccessibilityService {
     }
 
     private static final class ScanStats {
-        int visits, nodes, textNodes;
-        boolean limited;
+        int visits, nodes, textNodes, idNodes, clickableNodes;
+        boolean limited, structuresLimited;
+        final Set<String> structures = new LinkedHashSet<>();
         final Set<String> candidates = new LinkedHashSet<>();
     }
 
@@ -130,6 +141,15 @@ public final class GameTextProbeService extends AccessibilityService {
         if (node == null) return;
         if (!GameLabelProbe.isTarget(node.getPackageName())) return;
         stats.nodes++;
+        int childCount = node.getChildCount();
+        String id = GameLabelProbe.resourceId(node.getViewIdResourceName());
+        boolean clickable = node.isClickable();
+        if (id != null) stats.idNodes++;
+        if (clickable) stats.clickableNodes++;
+        String structure = GameLabelProbe.describeNode(node.getClassName(), id, clickable, childCount);
+        if (stats.structures.size() < MAX_STRUCTURES || stats.structures.contains(structure)) {
+            stats.structures.add(structure);
+        } else stats.structuresLimited = true;
         // Inspect only publicly exposed accessibility labels, never editable/password fields.
         if (!node.isPassword() && !node.isEditable()) {
             CharSequence text = node.getText(), desc = node.getContentDescription();
@@ -137,7 +157,7 @@ public final class GameTextProbeService extends AccessibilityService {
             add(stats.candidates, text);
             add(stats.candidates, desc);
         }
-        for (int i = 0, count = node.getChildCount(); i < count && active(current); i++) {
+        for (int i = 0; i < childCount && active(current); i++) {
             if (stats.visits >= MAX_NODES) { stats.limited = true; break; }
             visit(node.getChild(i), depth + 1, stats, current);
         }
@@ -152,9 +172,50 @@ public final class GameTextProbeService extends AccessibilityService {
         GameLabelProbe.Session current = session;
         if (current == null || !active(current) || event == null
                 || !GameLabelProbe.isTarget(event.getPackageName())) return;
-        // Count official events only. The polling worker, not event callbacks, reads UI labels.
-        // Do not access event text/source: it might represent a user's input.
-        current.event(SystemClock.elapsedRealtime());
+        final long observedAt = SystemClock.elapsedRealtime();
+        GameLabelProbe.EventType type = switch (event.getEventType()) {
+            case AccessibilityEvent.TYPE_VIEW_CLICKED -> GameLabelProbe.EventType.CLICK;
+            case AccessibilityEvent.TYPE_VIEW_SELECTED -> GameLabelProbe.EventType.SELECT;
+            case AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> GameLabelProbe.EventType.WINDOW_STATE;
+            case AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> GameLabelProbe.EventType.CONTENT_CHANGE;
+            default -> GameLabelProbe.EventType.OTHER;
+        };
+        current.event(observedAt, type);
+        // Frequent content updates are counted only. For clicks/select/window transitions,
+        // inspect a short-lived copy's structural source on the worker, never its text.
+        if (!type.inspectSource()) return;
+        Handler h = worker;
+        if (h == null || pendingEvents.incrementAndGet() > MAX_PENDING_EVENTS) {
+            if (h != null) pendingEvents.decrementAndGet();
+            current.skippedSource(observedAt);
+            return;
+        }
+        final AccessibilityEvent copy = AccessibilityEvent.obtain(event);
+        if (!h.post(() -> {
+            try { inspectEventSource(current, observedAt, type, copy); }
+            finally { copy.recycle(); pendingEvents.decrementAndGet(); }
+        })) {
+            copy.recycle();
+            pendingEvents.decrementAndGet();
+            current.skippedSource(observedAt);
+        }
+    }
+
+    private void inspectEventSource(GameLabelProbe.Session current, long observedAt,
+                                    GameLabelProbe.EventType type, AccessibilityEvent event) {
+        if (!active(current) || !GameLabelProbe.isTarget(event.getPackageName())) return;
+        String detail;
+        try {
+            AccessibilityNodeInfo source = event.getSource();
+            if (source == null) detail = "sourceなし";
+            else if (!GameLabelProbe.isTarget(source.getPackageName())) detail = "source対象外";
+            else detail = GameLabelProbe.describeNode(source.getClassName(), source.getViewIdResourceName(),
+                    source.isClickable(), source.getChildCount());
+        } catch (RuntimeException ex) {
+            detail = "source取得失敗";
+        }
+        if (active(current)) current.eventSource(SystemClock.elapsedRealtime(), observedAt, type,
+                event.getClassName(), detail);
     }
 
     @Override public void onInterrupt() { stopInspection(); }
