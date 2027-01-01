@@ -1,4 +1,4 @@
 <resources>
-    <string name="header_ocr_probe_name">DartsLab ゲーム画面OCRテスト</string>
-    <string name="header_ocr_probe_description">手動開始から3分間だけ公式DARTSLIVE HOMEのウィンドウを取得し、左上のゲーム名とラウンドを端末内で文字認識します。画像・生テキストを保存・転送しません。ML Kitは利用状況や性能などの統計をGoogleへ送信する場合があります。</string>
+    <string name="header_ocr_probe_name">DartsLab PC画像転送テスト</string>
+    <string name="header_ocr_probe_description">手動開始から3分間だけ公式DARTSLIVE HOMEの左上を切り抜き、所有PCのUSB接続（ADBのローカル転送）へ送ります。画像のファイル保存、外部サーバー送信、録画はしません。</string>
 </resources>

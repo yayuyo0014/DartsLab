@@ -57,7 +57,7 @@ PCのCtrl+Cで受信終了し、このプロセスが作成したADB転送だけ
 
 ## 開発状況
 
-純Javaの通知デコーダのテスト（82セグメント・チェンジ・不正データ・16進変換）とTCPテスト（バッファ、即時送信、ハートビート、再接続）、Pythonの受信テスト4件・CSV読み取り1件は成功。v0.1はユーザーのPixel実機で命中・チェンジ・バックグラウンド・CSV書き出し確認済み。v0.2のPixel→Windowsリアルタイム転送もユーザー実機で確認済み。v0.3はユーザーのPixelでAPK起動、デスクトップモードの公式ルート取得に成功したが、ゲーム選択・開始時も3ノード・文字0・候補なし。v0.4の実機で公式ウィンドウを7ノード認識したが、ゲーム選択時にCLICK/SELECTイベントなし、IDは汎用コンテナのみ。v0.5の窓撮影・OCRは未確認。ゲーム種別の自動確定、正式DB保存、カメラはまだ実装しない。
+純Javaの通知デコーダのテスト（82セグメント・チェンジ・不正データ・16進変換）とTCPテスト（バッファ、即時送信、ハートビート、再接続）、Pythonの受信テスト4件・CSV読み取り1件は成功。v0.1はユーザーのPixel実機で命中・チェンジ・バックグラウンド・CSV書き出し確認済み。v0.2のPixel→Windowsリアルタイム転送もユーザー実機で確認済み。v0.3はユーザーのPixelでAPK起動、デスクトップモードの公式ルート取得に成功したが、ゲーム選択・開始時も3ノード・文字0・候補なし。v0.4の実機で公式ウィンドウを7ノード認識したが、ゲーム選択時にCLICK/SELECTイベントなし、IDは汎用コンテナのみ。v0.5の端末内OCRは実機未確認のまま、ユーザーの希望によりv0.6でPC OCRへ変更。ゲーム種別の自動確定、正式DB保存、カメラはまだ実装しない。
 
 ## v0.3：ゲーム名取得テスト（任意）
 
@@ -94,7 +94,7 @@ v0.3の実機では外部画面の公式アプリを認識したが文字情報�
 参考: [Android AccessibilityNodeInfo#getViewIdResourceName](https://developer.android.com/reference/android/view/accessibility/AccessibilityNodeInfo#getViewIdResourceName())。純Java 64項目、既存命中デコーダ・TCPテスト成功。Android SDKがないためAPKビルド、Pixel実機でのID取得は未確認。
 
 
-## v0.5：左上だけの軽量OCR検証（任意）
+## v0.5（旧案）：左上だけの端末内OCR検証（v0.6では非使用）
 
 v0.4の実機でUnity系Activity名が観測され、個別ボタンのIDやクリックイベントは得られなかった。ユーザー提供の501およびSTANDARD CRICKETの横長画面では、画面左上にゲーム名/開始点数と現在ラウンド・上限が共通位置にあることを確認。スキンや中央の装飾文字・プレイヤー情報は認識対象から外す。ユーザーの希望で録画ではなく、対象ウィンドウの一時取得と左上のOCRを追加した。画像そのものはリポジトリに含めない。
 
@@ -117,3 +117,29 @@ v0.4の実機でUnity系Activity名が観測され、個別ボタンのIDやク�
 参考: [Window Screenshot API](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,java.util.concurrent.Executor,android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) / [ML Kit Android OCR](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) / [ML Kitプライバシー](https://developers.google.com/ml-kit/terms)。
 
 純Java HeaderOcrProbeTest 57項目（提供画面相当の合成テキスト、切り抜きサイズ、ラウンド妥当性、連続確認・リセット、期限、失敗停止）、既存GameLabelProbeTest 64項目、命中/TCP、Python受信5件成功。開発環境にAndroid SDKがないためAPKビルド、Pixelの撮影API、実画像の認識精度、ゲームの動作負荷は未確認。
+
+
+## v0.6：PC解析アプリと切り抜き画像USB転送（現在）
+
+ユーザーの希望で端末内ML Kitは取り除き、OCR・分析をPCへ集約。Androidは既存命中通知と左上画像の送信のみ。旧ゲームアプリ main.py、ゲームDBは変更しない。画像転送は別のlocalhost:8766を使用し、既存投球転送8765とは独立。PC接続が検出できない間は撮影しない。画像は最新1件だけ送信待ちし、PC側でも最新1件だけOCR待ち。画像は録画/ファイル保存せずメモリ上で破棄する。保護画面は停止、回避しない。
+
+### Windowsの準備（最初の1回）
+
+- 既存の .venv / PySide6 / ADB を利用する。追加Pythonライブラリなし。
+- PCに [Tesseract OCR](https://tesseract-ocr.github.io/tessdoc/Installation.html#windows) を導入する（公式ドキュメントが案内するUB Mannheim Windows版、英語 eng モデル）。Windowsの標準インストール先やPATHから自動検出するので通常は設定不要。インストール未実施の場合はGUIから導入案内を開くか「OCRエンジンを選択」で tesseract.exe を指定する。エンジンなしでも投球受信可、画像取得はしない。
+
+### 実機手順
+
+1. DartsLabルートで git pull --ff-only。Android Studioで最新版v0.6をPixelにRun。以前のコマンドライン受信は停止しておく（PC受信の重複防止）。
+2. DartsLabルートの **DartsLabAnalysis.pyw** をダブルクリックする。Windowsで.pywの関連付けが適切なら .venv のpythonw.exeを利用し、別のコンソールを開かずGUI起動する。開けなければVS Codeから `python -m experiments.companion.analysis_app`。GUIはPySide6。
+3. PCの「USB受信開始」。ADBは従来通り自動検出、投球・画像で別々の一時転送ポートを作成し終了時削除する。
+4. Pixelで公式アプリを先にボードへ接続し、Probeの「通知だけ受信する」を開始する。PCで投球接続を確認。
+5. 「PC OCR用画像転送テスト」→「PC画像転送のユーザー補助設定を開く」→ **DartsLab PC画像転送テスト** を許可。Probeに戻って「PC画像転送開始（3分）」を明示的に押す。
+6. 公式501、STANDARD CRICKETを開始し左上表示を数秒維持。PCにゲーム名・ラウンド・2回連続確認・OCR処理時間が表示されるか確認。その間の実機投球・公式の音/演出/BLE接続に影響がないか確認する。
+7. 終了時はGUIの「停止」、Pixel側の「PC画像転送を停止」および投球受信停止。ユーザー補助を無効化する。3分後、保護画面、繰り返し失敗時にも画像転送は停止する。
+
+PC GUIはライブ命中、通知間隔（10秒以上除外）、受信命中内のブル割合、直近150通知、ゲーム名/ラウンド候補を表示する。外れた投球を受信できないため正式ブル率ではない。画像認識は2回連続で同じ候補なら確認済みと表示するのみ、モード自動確定、開始/終了や同じゲームの再試合、ゲームへの投球紐付けは未実装。CSVはGit除外済み data/companion-probe の analysis-throws-* / analysis-header-* へ別々に自動保存。OCR生テキストや画像は保存しない。
+
+画像プロトコルDLC1: 127.0.0.1:8766に接続したらASCII DLC1、その後48バイトのbig-endianヘッダー（連番u64・UTC ms i64・Pixel elapsed ns i64・display ID i32・元幅高さi32×2・切り抜き幅高さi32×2・PNGバイト長i32）とPNG。全0ヘッダーはheartbeat。最大PNG 1MB、横幅最大512px、対象は確認済み公式ウィンドウ左上21%×14.5%、元画像の一時取得は必要。3分期限、PC接続なしでは撮影を開始しない。画像を保存せずTesseract子プロセスのstdin→stdoutで読み取る（Windowsではコンソール非表示）。ゲーム名候補とラウンド値のみを残す。
+
+検証: Python新規8件、既存受信5件、Java切り抜きセッション12項目・TCPメタデータ/ハートビート・既存BLE/TCP/IDテスト成功。Linuxの実Tesseractで501/CRICKETの合成ヘッダーを認識成功。実際の画像レイアウトのOCR、Windows GUI・Tesseract導入・ADB実機、Androidビルドは環境未対応のため未確認。

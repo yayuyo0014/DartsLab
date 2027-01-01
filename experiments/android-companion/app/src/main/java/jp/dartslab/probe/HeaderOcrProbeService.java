@@ -15,22 +15,19 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
-import com.google.mlkit.vision.common.InputImage;
-import com.google.mlkit.vision.text.TextRecognition;
-import com.google.mlkit.vision.text.TextRecognizer;
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+import java.io.ByteArrayOutputStream;
 
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Separate opt-in, bounded window OCR experiment. No recording, no image files. */
+/** Separate opt-in, bounded window crop transfer. No on-device OCR, recording or image files. */
 public final class HeaderOcrProbeService extends AccessibilityService {
     private static volatile HeaderOcrProbeService instance;
     private static volatile HeaderOcrProbe.Session session;
     private HandlerThread workerThread;
     private Handler worker;
-    private TextRecognizer recognizer;
+    private long sequence;
     private final AtomicBoolean busy = new AtomicBoolean();
 
     static boolean supported() { return Build.VERSION.SDK_INT >= 34; }
@@ -41,7 +38,7 @@ public final class HeaderOcrProbeService extends AccessibilityService {
     }
     static String report() {
         HeaderOcrProbe.Session s = session;
-        return (supported() ? (connected() ? "OCRユーザー補助: 接続済み" : "OCRユーザー補助: 未接続")
+        return (supported() ? (connected() ? "PC画像転送のユーザー補助: 接続済み" : "PC画像転送のユーザー補助: 未接続")
                 : "Android 14以上が必要です") + "\n"
                 + (s == null ? "検証は開始していません" : s.report(SystemClock.elapsedRealtime()));
     }
@@ -50,7 +47,8 @@ public final class HeaderOcrProbeService extends AccessibilityService {
         HeaderOcrProbeService service = instance;
         if (!supported() || service == null || service.worker == null) return false;
         stopInspection();
-        HeaderOcrProbe.Session next = new HeaderOcrProbe.Session(SystemClock.elapsedRealtime());
+        HeaderOcrProbe.Session next = new HeaderOcrProbe.Session(SystemClock.elapsedRealtime(), new HeaderCropStream(HeaderCropStream.PORT));
+        next.stream.start();
         session = next;
         if (!service.worker.post(() -> service.poll(next))) { next.stop(); return false; }
         return true;
@@ -70,7 +68,7 @@ public final class HeaderOcrProbeService extends AccessibilityService {
         super.onServiceConnected();
         stopInspection();
         if (workerThread == null) {
-            workerThread = new HandlerThread("DartsLabHeaderOCR");
+            workerThread = new HandlerThread("DartsLabHeaderCrop");
             workerThread.start();
             worker = new Handler(workerThread.getLooper());
         }
@@ -118,10 +116,12 @@ public final class HeaderOcrProbeService extends AccessibilityService {
     }
 
     private void poll(HeaderOcrProbe.Session s) {
-        if (!active(s)) return;
+        if (!active(s)) { s.stop(); return; }
         Handler h = worker;
         if (h == null) return;
-        if (!busy.get()) {
+        if (!s.stream.connected()) {
+            s.waiting(SystemClock.elapsedRealtime(), "PC解析アプリの画像受信待ち");
+        } else if (!busy.get()) {
             try {
                 Target target = findTarget();
                 if (target == null) {
@@ -137,10 +137,11 @@ public final class HeaderOcrProbeService extends AccessibilityService {
             }
         }
         if (active(s)) h.postDelayed(() -> poll(s), HeaderOcrProbe.POLL_MS);
+        else s.stop();
     }
 
     private void requestScreenshot(HeaderOcrProbe.Session s, Target target, long began, Executor executor) {
-        if (!active(s) || !supported()) {
+        if (!active(s) || !supported() || !s.stream.connected()) {
             busy.set(false);
             return;
         }
@@ -168,10 +169,10 @@ public final class HeaderOcrProbeService extends AccessibilityService {
     private void receiveScreenshot(HeaderOcrProbe.Session s, Target target, long began,
                                    Executor executor, ScreenshotResult screenshot) {
         Bitmap hardware = null, software = null, crop = null;
-        boolean submitted = false;
         // The hardware buffer must be closed even if user has stopped while capture was in flight.
         try (HardwareBuffer buffer = screenshot.getHardwareBuffer()) {
-            if (!active(s) || !stillTarget(target)) return;
+            if (!active(s) || !s.stream.connected() || !stillTarget(target)) return;
+            long epoch = System.currentTimeMillis(), tick = SystemClock.elapsedRealtimeNanos();
             hardware = Bitmap.wrapHardwareBuffer(buffer, screenshot.getColorSpace());
             if (hardware == null) throw new IllegalStateException("bitmap");
             int width = hardware.getWidth(), height = hardware.getHeight();
@@ -194,31 +195,26 @@ public final class HeaderOcrProbeService extends AccessibilityService {
                     new Rect(0, 0, outW, outH), new Paint(Paint.FILTER_BITMAP_FLAG));
             software.recycle(); software = null;
             hardware.recycle(); hardware = null;
+            if (!active(s) || !s.stream.connected()) return;
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            if (!crop.compress(Bitmap.CompressFormat.PNG, 100, bytes)) throw new IllegalStateException("png");
+            byte[] png = bytes.toByteArray();
+            if (png.length > HeaderCropStream.MAX_PNG) {
+                s.failed(SystemClock.elapsedRealtime(), "切り抜き画像が大きすぎます", false);
+                return;
+            }
             if (!active(s)) return;
-            if (recognizer == null) recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
-            final Bitmap input = crop;
-            recognizer.process(InputImage.fromBitmap(input, 0)).addOnCompleteListener(executor, task -> {
-                try {
-                    if (!active(s)) return;
-                    if (task.isSuccessful()) {
-                        // Raw OCR text stays in this callback; retain only canonical game/round.
-                        HeaderOcrProbe.Reading reading = HeaderOcrProbe.parse(task.getResult().getText());
-                        s.result(SystemClock.elapsedRealtime(), reading, target.displayId, width, height,
-                                outW, outH, SystemClock.elapsedRealtime() - began);
-                    } else s.failed(SystemClock.elapsedRealtime(), "端末内OCR失敗", false);
-                } finally {
-                    input.recycle();
-                    busy.set(false);
-                }
-            });
-            submitted = true;
+            boolean queued = s.stream.publish(new HeaderCropStream.Frame(++sequence, epoch, tick,
+                    target.displayId, width, height, outW, outH, png));
+            s.result(SystemClock.elapsedRealtime(), target.displayId, width, height, outW, outH,
+                    SystemClock.elapsedRealtime() - began, queued);
         } catch (RuntimeException e) {
-            if (active(s)) s.failed(SystemClock.elapsedRealtime(), "切り抜きまたはOCR準備に失敗", false);
+            if (active(s)) s.failed(SystemClock.elapsedRealtime(), "切り抜きまたは画像転送準備に失敗", false);
         } finally {
             if (software != null) software.recycle();
             if (hardware != null) hardware.recycle();
-            if (!submitted && crop != null) crop.recycle();
-            if (!submitted) busy.set(false);
+            if (crop != null) crop.recycle();
+            busy.set(false);
         }
     }
 
@@ -227,10 +223,6 @@ public final class HeaderOcrProbeService extends AccessibilityService {
 
     @Override public void onDestroy() {
         if (instance == this) { instance = null; stopInspection(); }
-        Handler h = worker;
-        if (h != null) h.post(() -> {
-            if (recognizer != null) { recognizer.close(); recognizer = null; }
-        });
         if (workerThread != null) workerThread.quitSafely();
         worker = null;
         workerThread = null;

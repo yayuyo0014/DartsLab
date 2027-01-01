@@ -80,34 +80,34 @@ public final class MainActivity extends Activity {
                 new Intent(this, ProbeService.class).setAction(ProbeService.STOP)));
         count = text(root, "", 20);
         export = button(root, "最新CSVを書き出す", this::exportLatest);
-        TextView ocrHeading = text(root, "ゲーム画面OCRテスト", 18);
+        TextView ocrHeading = text(root, "PC OCR用画像転送テスト", 18);
         ocrHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        text(root, "公式ウィンドウの左上だけを端末内で認識します。画像は保存・送信しません。", 14);
-        button(root, "OCR用ユーザー補助の設定を開く", () ->
+        text(root, "公式ウィンドウの左上だけをUSB経由でPCに送ります。スマホでOCRせず、画像はファイル保存しません。", 14);
+        button(root, "PC画像転送のユーザー補助設定を開く", () ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        startOcr = button(root, "OCR検証開始（3分）", () -> {
+        startOcr = button(root, "PC画像転送開始（3分）", () -> {
             new android.app.AlertDialog.Builder(this)
-                    .setTitle("ゲーム画面OCRの検証")
-                    .setMessage("公式アプリのウィンドウを約1.2秒間隔で一時取得して左上を切り抜きます。画像・生テキストは保存せず、端末内ML Kitで認識します。ML Kitは性能・利用状況等の統計をGoogleに送る場合があります。3分で自動停止します。")
+                    .setTitle("PCへの切り抜き画像転送")
+                    .setMessage("公式アプリのウィンドウを約1.2秒間隔で一時取得し、左上の小さな画像だけを所有PCへUSB転送します。PC側でOCRし、画像は保存しません。PC未接続時は撮影せず、3分で自動停止します。")
                     .setNegativeButton("キャンセル", null)
                     .setPositiveButton("検証開始", (dialog, which) -> {
                         GameTextProbeService.stopInspection();
-                        if (!HeaderOcrProbeService.startInspection()) toast("OCR用ユーザー補助を有効にしてください");
+                        if (!HeaderOcrProbeService.startInspection()) toast("PC画像転送のユーザー補助を有効にしてください");
                         render();
                     }).show();
         });
-        stopOcr = button(root, "OCR検証を停止", () -> {
+        stopOcr = button(root, "PC画像転送を停止", () -> {
             HeaderOcrProbeService.stopInspection();
             render();
         });
-        button(root, "OCR検証結果をコピー", () -> {
+        button(root, "PC画像転送結果をコピー", () -> {
             ClipboardManager clipboard = getSystemService(ClipboardManager.class);
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText("DartsLab OCR検証", HeaderOcrProbeService.report()));
-                toast("OCR検証結果をコピーしました");
+                toast("PC画像転送結果をコピーしました");
             }
         });
-        button(root, "OCR用ユーザー補助を無効化", () -> {
+        button(root, "PC画像転送のユーザー補助を無効化", () -> {
             HeaderOcrProbeService.disableInspectionService();
             render();
         });

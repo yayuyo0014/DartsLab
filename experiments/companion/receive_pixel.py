@@ -56,7 +56,7 @@ class StreamHistory:
         return Reading(expected_session, seq, event, interval, missing)
 
 
-def read_connection(sock, history: StreamHistory):
+def read_connection(sock, history: StreamHistory, on_connect=None):
     """Read one session until EOF, preserving history on reconnect."""
     with sock.makefile("rb") as source:
         session = None
@@ -73,7 +73,10 @@ def read_connection(sock, history: StreamHistory):
                 if frame.get("type") != "hello" or frame.get("version") != 1:
                     raise ValueError("Pixel Probeの通信バージョンが一致しません")
                 session = str(uuid.UUID(frame["session"]))
-                print(f"Pixel接続: セッション {session[:8]}", flush=True)
+                if on_connect is not None:
+                    on_connect(session)
+                else:
+                    print(f"Pixel接続: セッション {session[:8]}", flush=True)
                 continue
             if frame.get("session") != session:
                 raise ValueError("セッションが途中で変化しました")
