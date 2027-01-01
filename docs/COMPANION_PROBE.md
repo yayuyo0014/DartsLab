@@ -1,0 +1,82 @@
+# 併用型DartsLabの予備検証（画面録画なし）
+
+目的は、購入済みのDARTSLIVE HOMEとPixel上の公式アプリを使いながら、独立した分析に必要なデータが取れるか確かめること。ゲーム本体・既存DB・公式アプリは変更しない。公式サーバーにも接続しない。
+
+## 1. 同時受信の試験（まずこれだけ）
+
+公式アプリをPixelのデスクトップモードで起動し、所有ボードに接続。実機の公式ゲーム画面を表示してから、DartsLabフォルダのターミナル（既存 .venv）で以下を実行。
+
+```powershell
+python -m experiments.companion.listen --seconds 60
+```
+
+検索に出ない場合は、以前自分のPCで確認したボードのMACアドレスを `--address` に指定する。以下は架空のアドレスなので置き換える。
+
+```powershell
+python -m experiments.companion.listen --address 12:34:56:78:9A:BC --seconds 60
+```
+
+PCと公式アプリの両方で同じ3投とチェンジが確認できれば直接併用の候補。PCに通知が来ても公式が切断されたら成功ではない。PCに接続できない、ボードが検索結果に出ない場合は、無理に再接続を繰り返さず試験終了。公式アプリの接続状態を確認して必要なら再接続する。このコマンドは通知購読（CCCD設定）以外の独自コマンドを送らない。ログには時刻、命中、元通知を保存する。
+
+### PC直結できない場合の同一Pixelでの試験
+
+別アプリからAndroidが共有するGATT接続を利用できる可能性がある。先に無償の [nRF Connect for Mobile](https://play.google.com/store/apps/details?id=no.nordicsemi.android.mcp) をインストールし、公式アプリを外部画面で起動したまま、スマホ側でnRF Connectを開く。ボードを検索、または接続済み/登録済み機器から選べる場合に接続し、CLIENTのCharacteristic `6e40fff6-b5a3-f393-e0a9-e50e24dcca9e` の通知を有効にする。公式アプリの表示も維持された状態で3投を試す。未知の値の書き込み、DFU、ファームウェア変更、他機器への接続はしない。
+
+- 成功: 次段階でAndroidの小型受信・転送アプリを作る（今回まだAPKは作らない）。
+- 失敗: 検索に出ないだけでは共有GATT不可とは断定できない。Androidの接続済みGATT機器を列挙する専用検証アプリを次に検討する。
+- 参考: [Android BLE通知API](https://developer.android.com/develop/connectivity/bluetooth/ble/transfer-ble-data) / [BluetoothManager](https://developer.android.com/reference/android/bluetooth/BluetoothManager)
+
+## 2. ゲーム選択にBLEが使われるか（HCIログを後から比較）
+
+ゲームを選ぶ操作自体はボードの通知とは別。ボードへのコマンドが存在することも、選択がスマホ内だけで完結することも、まだ確認していない。本実験は公式アプリの実行中にユーザー自身のPixelが収集した標準デバッグログだけを読む。公式アプリのコード、画面、音や内部データの取得はしない。
+
+### Pixelの準備
+
+1. 設定の開発者向けオプションで Bluetooth HCIスヌープログを有効（Fullが選べる場合はFull）にする。BluetoothをOFF→ONにする。公式アプリでボードに再接続。モニター出力はそのままでよい。
+2. 開発者向けオプションでUSBデバッグまたはワイヤレスデバッグを有効にする。モニター接続でUSB端子を使用中なら同じWi-Fiのワイヤレスデバッグを推奨。
+3. PCでADBを認識できるか確認。Android Studioの通常のSDK配置の例（PowerShell）。
+
+```powershell
+$adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
+& $adb devices
+```
+
+ワイヤレスデバッグの場合、Pixelで「ペア設定コードによるデバイスのペア設定」画面を開き、表示されたIPとペア用ポートで `& $adb pair IP:ペア用ポート`。コードを入力し、ワイヤレスデバッグ画面の接続用IPとポートで `& $adb connect IP:接続用ポート`。ペア用と接続用のポートは違う場合がある。自分の端末のみ認証する。
+
+### 操作を記録
+
+```powershell
+python -m experiments.companion.capture --adb "$adb"
+```
+
+指示に沿い、PC側のEnterで開始・終了を記録し、その間にスマホで操作する。301/501/701/901/1101/1501、501の再試行、待機、命中・チェンジを比較する。選択できないモードはスキップ可。ゲーム選択と開始が一続きのため、送信が見つかった場合は改めて選択だけ・開始だけに分けて検証する。測定の外でメニューに戻る。最後にボードを切断するよう指示される。バグレポート取得は数分程度かかることがある。
+
+端末の時刻で区間を記録するので、PCとスマホの時計のずれを避ける。区間の境界に操作を詰めない。秒単位しか取得できない端末に備え、操作の前後に1秒以上余裕を置く。
+
+### 解析
+
+実験が表示したZIPとmarkers.jsonのパス、所有ボードのMACを指定する（下記は架空の例）。
+
+```powershell
+python -m experiments.companion.analyze "data/companion-probe/実験フォルダ/pixel-bugreport.zip" --markers "data/companion-probe/実験フォルダ/markers.json" --address 12:34:56:78:9A:BC
+```
+
+操作区間ごとに、スマホ→ボードのATT送信数・書き込み数、ボード→スマホの既知命中/CHANGE通知数を表示する。JSONとCSVも生成する。命中の陽性対照、接続区間、ログ範囲、欠落が確認できない場合は判定保留。固定ATTのみを扱い、EATTや未知通信は完全には検証できない。アドレスが変化した場合や接続開始がログにない場合も判定不能。送信ゼロが観測されても絶対に通信しないことの証明にはならない。ゲーム選択を自動認識できると断定しない。
+
+標準HCIログはAndroidのアップデートや端末設定により取得できない場合がある。完全なH4形式のbtsnoop_hci.logを含むZIPまたは単体ログのみ対応。btsnoozのみ・フィルタ済みで陽性対照がないログは再試験する。
+
+### プライバシー
+
+HCIログとバグレポートには他のBluetooth機器、端末の状態等の情報が含まれる場合がある。ローカルの Git 除外済み `data/companion-probe/` に保存し、ZIPや生ログ全体を公開・アップロードしない。共有する場合は対象ボードの集計だけ（個人情報・アドレスは除去）。試験後はHCIスヌープログを無効にしBluetoothを再起動、不要なデバッグ許可も解除する。必要なくなった生ログは自分で削除する。
+
+参考: [Android Bluetoothのデバッグ](https://source.android.com/docs/core/connect/bluetooth/verifying_debugging) / [ADB（ワイヤレスデバッグ）](https://developer.android.com/tools/adb)
+
+## 結果の判断と次段階
+
+- 直接または同一Pixelで同時通知が得られる → 受信ソースを分離したDartsLabの分析モードへ。
+- ゲーム開始・選択に再現可能な識別情報がある → 追加調査で対応関係を確認し、取りこぼし対策を設計。
+- 送信がない、あるいは識別できない → 卓上のPCで301/501等をワンクリックで選択する方法を優先。画面録画/OCRは今回の対象外。
+- ゲームの開始/終了、訂正、外れた投球は別途記録方法が必要。今回の通信から勝手に推測しない。
+- カメラ、ゲームの再実装、分析DBの変更、本番スマホ転送アプリは未実装。
+
+テスト: `python -m unittest discover -s tests -p test_companion_probe.py -v`。ダミーパケットでBTSnoop読み込み、ログ回転、他機器除外、分割L2CAP、通知・送信の集計、欠落検出、アドレスと接続ハンドルの再利用を検証。Windows/Pixel/実ボードはユーザー確認待ち。
