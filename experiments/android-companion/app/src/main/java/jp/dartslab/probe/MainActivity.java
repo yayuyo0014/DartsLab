@@ -37,8 +37,8 @@ import java.util.List;
 public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> devices = new ArrayList<>();
-    private TextView status, liveStatus, count, log, listHint, gameTextStatus;
-    private Button refresh, start, stop, export, startGameText, stopGameText;
+    private TextView status, liveStatus, count, log, listHint, gameTextStatus, ocrStatus;
+    private Button refresh, start, stop, export, startGameText, stopGameText, startOcr, stopOcr;
     private Spinner choice;
     private File exportFile;
     private static final int PERMISSION = 10, EXPORT = 11;
@@ -80,6 +80,38 @@ public final class MainActivity extends Activity {
                 new Intent(this, ProbeService.class).setAction(ProbeService.STOP)));
         count = text(root, "", 20);
         export = button(root, "最新CSVを書き出す", this::exportLatest);
+        TextView ocrHeading = text(root, "ゲーム画面OCRテスト", 18);
+        ocrHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        text(root, "公式ウィンドウの左上だけを端末内で認識します。画像は保存・送信しません。", 14);
+        button(root, "OCR用ユーザー補助の設定を開く", () ->
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        startOcr = button(root, "OCR検証開始（3分）", () -> {
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("ゲーム画面OCRの検証")
+                    .setMessage("公式アプリのウィンドウを約1.2秒間隔で一時取得して左上を切り抜きます。画像・生テキストは保存せず、端末内ML Kitで認識します。ML Kitは性能・利用状況等の統計をGoogleに送る場合があります。3分で自動停止します。")
+                    .setNegativeButton("キャンセル", null)
+                    .setPositiveButton("検証開始", (dialog, which) -> {
+                        GameTextProbeService.stopInspection();
+                        if (!HeaderOcrProbeService.startInspection()) toast("OCR用ユーザー補助を有効にしてください");
+                        render();
+                    }).show();
+        });
+        stopOcr = button(root, "OCR検証を停止", () -> {
+            HeaderOcrProbeService.stopInspection();
+            render();
+        });
+        button(root, "OCR検証結果をコピー", () -> {
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText("DartsLab OCR検証", HeaderOcrProbeService.report()));
+                toast("OCR検証結果をコピーしました");
+            }
+        });
+        button(root, "OCR用ユーザー補助を無効化", () -> {
+            HeaderOcrProbeService.disableInspectionService();
+            render();
+        });
+        ocrStatus = text(root, "", 14);
         TextView gameHeading = text(root, "ゲーム名取得テスト", 18);
         gameHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         text(root, "文字情報・ボタンID・クリックイベントを3分間検証します。公式アプリのゲーム選択・開始を試してください。画像・個人情報の記録、PCへの送信はしません。", 14);
@@ -225,8 +257,13 @@ public final class MainActivity extends Activity {
         start.setEnabled(!active && !devices.isEmpty());
         stop.setEnabled(active);
         export.setEnabled(!active && newestFile() != null);
+        boolean ocrInspecting = HeaderOcrProbeService.inspecting();
+        startOcr.setEnabled(HeaderOcrProbeService.supported() && HeaderOcrProbeService.connected() && !ocrInspecting);
+        stopOcr.setEnabled(ocrInspecting);
+        String ocrReport = HeaderOcrProbeService.report();
+        if (!ocrReport.contentEquals(ocrStatus.getText())) ocrStatus.setText(ocrReport);
         boolean inspecting = GameTextProbeService.inspecting();
-        startGameText.setEnabled(GameTextProbeService.connected() && !inspecting);
+        startGameText.setEnabled(GameTextProbeService.connected() && !inspecting && !ocrInspecting);
         stopGameText.setEnabled(inspecting);
         String report = GameTextProbeService.report();
         if (!report.contentEquals(gameTextStatus.getText())) gameTextStatus.setText(report);

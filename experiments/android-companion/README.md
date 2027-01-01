@@ -1,6 +1,6 @@
 # DartsLab Pixel Probe
 
-Pixelで公式DARTSLIVE HOMEアプリを使いながら、同じAndroid端末上の別アプリで命中通知が受信できるか調べる小さな試験用アプリ。公式ゲームの画面画像・内部ファイル・カメラ・マイクは使わない。v0.3では任意のユーザー補助による公開UI文字の検証を分離して追加した。PCへの転送はUSB/ADBのローカル接続のみ。PCのBluetooth接続も不要。
+Pixelで公式DARTSLIVE HOMEアプリを使いながら、同じAndroid端末上の別アプリで命中通知が受信できるか調べる小さな試験用アプリ。公式ゲームの内部ファイル・カメラ・マイクは使わない。v0.3/v0.4では公開UI文字・構造、v0.5ではユーザーの希望により別サービスで任意の左上OCR検証を追加した。画像の保存・録画はしない。PCへの転送はUSB/ADBのローカル接続のみ。PCのBluetooth接続も不要。
 
 ## 起動（Windows / Android Studio）
 
@@ -57,7 +57,7 @@ PCのCtrl+Cで受信終了し、このプロセスが作成したADB転送だけ
 
 ## 開発状況
 
-純Javaの通知デコーダのテスト（82セグメント・チェンジ・不正データ・16進変換）とTCPテスト（バッファ、即時送信、ハートビート、再接続）、Pythonの受信テスト4件・CSV読み取り1件は成功。v0.1はユーザーのPixel実機で命中・チェンジ・バックグラウンド・CSV書き出し確認済み。v0.2のPixel→Windowsリアルタイム転送もユーザー実機で確認済み。v0.3はユーザーのPixelでAPK起動、デスクトップモードの公式ルート取得に成功したが、ゲーム選択・開始時も3ノード・文字0・候補なし。v0.4のボタンIDとクリックイベント取得は未確認。ゲーム種別の自動確定、正式DB保存、カメラはまだ実装しない。
+純Javaの通知デコーダのテスト（82セグメント・チェンジ・不正データ・16進変換）とTCPテスト（バッファ、即時送信、ハートビート、再接続）、Pythonの受信テスト4件・CSV読み取り1件は成功。v0.1はユーザーのPixel実機で命中・チェンジ・バックグラウンド・CSV書き出し確認済み。v0.2のPixel→Windowsリアルタイム転送もユーザー実機で確認済み。v0.3はユーザーのPixelでAPK起動、デスクトップモードの公式ルート取得に成功したが、ゲーム選択・開始時も3ノード・文字0・候補なし。v0.4の実機で公式ウィンドウを7ノード認識したが、ゲーム選択時にCLICK/SELECTイベントなし、IDは汎用コンテナのみ。v0.5の窓撮影・OCRは未確認。ゲーム種別の自動確定、正式DB保存、カメラはまだ実装しない。
 
 ## v0.3：ゲーム名取得テスト（任意）
 
@@ -92,3 +92,28 @@ v0.3の実機では外部画面の公式アプリを認識したが文字情報�
 公式画面のボタンごとに固有のIDやクリック発生元が観測できれば、選択時と開始時の対応を追加検証する。汎用的なRoot/SurfaceViewのIDのみ、あるいはクリックイベントが0なら、個々のゲームボタンにアクセスできるとは言えない。レイアウト更新やイベント欠落もあるため、ゲームモードの自動確定は実装しない。
 
 参考: [Android AccessibilityNodeInfo#getViewIdResourceName](https://developer.android.com/reference/android/view/accessibility/AccessibilityNodeInfo#getViewIdResourceName())。純Java 64項目、既存命中デコーダ・TCPテスト成功。Android SDKがないためAPKビルド、Pixel実機でのID取得は未確認。
+
+
+## v0.5：左上だけの軽量OCR検証（任意）
+
+v0.4の実機でUnity系Activity名が観測され、個別ボタンのIDやクリックイベントは得られなかった。ユーザー提供の501およびSTANDARD CRICKETの横長画面では、画面左上にゲーム名/開始点数と現在ラウンド・上限が共通位置にあることを確認。スキンや中央の装飾文字・プレイヤー情報は認識対象から外す。ユーザーの希望で録画ではなく、対象ウィンドウの一時取得と左上のOCRを追加した。画像そのものはリポジトリに含めない。
+
+### 実機手順
+
+1. 既存Probeを停止して最新版をAndroid StudioでRun。Gradleが追加依存（端末内ML Kit Latin OCRの同梱モデル）を初回ダウンロードする。
+2. 「ゲーム画面OCRテスト」→「OCR用ユーザー補助の設定を開く」。新しい **DartsLab ゲーム画面OCRテスト** サービスを選択し、説明を確認して任意で許可。旧文字/IDサービスは無効化可。
+3. Probeに戻り「OCR検証開始（3分）」を押して、対象・処理・ML Kit統計について確認して開始する。サービスへの許可だけでは取得しない。
+4. 普段のPixelデスクトップモードで501を開始して5秒程度表示。1ラウンド投げて次ラウンドへの変化を見る。メニューに戻ってSTANDARD CRICKETを開始し5秒程度表示。必要に応じ、スキン・解像度・COUNT-UPを変えて再試験。
+5. 「OCR検証を停止」→「OCR検証結果をコピー」で結果を共有。画面にゲーム名、ラウンド、2回連続確認、元画像とOCR画像サイズ、撮影/OCR件数、取得〜OCR完了時間（平均/最大）が表示される。画像は表示・保存・PC転送しない。テスト後にOCR用ユーザー補助を無効化。
+
+### 取得範囲と制限
+
+- Android 14以上の takeScreenshotOfWindow APIを利用。公式パッケージのルートを確認し、単一の公式ウィンドウだけを対象にする（外部画面優先、曖昧なら取得しない）。撮影後も同じ公式ウィンドウか確認。画面全体の録画やタッチ入力取得なし。保護画面・撮影不可に対する迂回・権限回避なし。
+- OSは公式ウィンドウ全体を一時的にRAM上へ渡す。左上幅21%、高さ14.5%（約3%）をソフトウェアで切り抜き、横幅最大512pxに縮小してOCRへ渡す。元画像と切り抜きは使い終えたら破棄。元画像1200万画素超は停止する。16:9の提供画面から決めた初期位置であり、別のアスペクト比・タイトルバー・スキンで要調整の場合がある。
+- 1.2秒間隔で最大1件だけ処理、3分で停止。画像取得・OCRは専用ワーカーで実行。連続3回失敗または保護画面では停止。実測の処理時間はCPU/GPU全体の利用率ではなく、ゲームの負荷がないことを保証しない。
+- OCRの入力と結果認識は端末内（bundled ML Kit text-recognition 16.0.1）。画像・OCR生テキストはファイル/DB/ネットワーク/PCへ送らず、許可リストのゲーム名と妥当なround/max、時刻・件数・サイズ・処理時間のみをメモリ保持。GoogleのML Kitは性能・利用状況等の指標をGoogleへ送る場合がある（アプリの開始確認にも明示）。
+- 2回同じゲーム名+ラウンドが読めた場合は「2回連続確認」と表示するだけ。開始/終了・同じゲームの再試合を自動確定せず、既存データやPCの投球ストリームにはまだ連携しない。タイトル位置と読み取り精度が実測できてから設計する。
+
+参考: [Window Screenshot API](https://developer.android.com/reference/android/accessibilityservice/AccessibilityService#takeScreenshotOfWindow(int,java.util.concurrent.Executor,android.accessibilityservice.AccessibilityService.TakeScreenshotCallback)) / [ML Kit Android OCR](https://developers.google.com/ml-kit/vision/text-recognition/v2/android) / [ML Kitプライバシー](https://developers.google.com/ml-kit/terms)。
+
+純Java HeaderOcrProbeTest 57項目（提供画面相当の合成テキスト、切り抜きサイズ、ラウンド妥当性、連続確認・リセット、期限、失敗停止）、既存GameLabelProbeTest 64項目、命中/TCP、Python受信5件成功。開発環境にAndroid SDKがないためAPKビルド、Pixelの撮影API、実画像の認識精度、ゲームの動作負荷は未確認。

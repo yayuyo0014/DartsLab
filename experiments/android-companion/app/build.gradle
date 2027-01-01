@@ -9,11 +9,16 @@ android {
         applicationId 'jp.dartslab.probe'
         minSdk 33
         targetSdk 35
-        versionCode 4
-        versionName '0.4'
+        versionCode 5
+        versionName '0.5'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+}
+
+// Bundled Latin-script OCR; no cloud image inference or runtime model download required.
+dependencies {
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
 }
