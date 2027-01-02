@@ -40,7 +40,8 @@ public final class ProbeService extends Service {
     static final String EXTRA_ADDRESS = "address";
     static final UUID NOTIFY = UUID.fromString("6e40fff6-b5a3-f393-e0a9-e50e24dcca9e");
 
-    static volatile boolean running = false;
+    static volatile boolean running = false, receiving = false;
+    static volatile String activeAddress = "";
     static volatile String status = "公式アプリで接続してから機器一覧を更新してください";
     static volatile int hits = 0, changes = 0;
     static volatile String liveStatus = "PC転送未開始";
@@ -93,6 +94,9 @@ public final class ProbeService extends Service {
             return START_NOT_STICKY;
         }
         running = true;
+        receiving = false;
+        activeAddress = intent.getStringExtra(EXTRA_ADDRESS);
+        if (activeAddress == null) activeAddress = "";
         status = "接続中の機器を確認しています";
         liveStatus = "PC転送準備中";
         hits = changes = 0;
@@ -177,6 +181,7 @@ public final class ProbeService extends Service {
                 // Android側で受信先を登録するだけ。公式が設定したCCCDには触れない。
                 subscribed = source.setCharacteristicNotification(characteristic, true);
                 if (!subscribed) { finish("通知のローカル登録に失敗しました"); return; }
+                receiving = true;
                 status = "通知待ち（CCCD書き込みなし）。公式画面が正常か確認して投げてください";
             } catch (SecurityException e) { finish("Bluetooth権限が取り消されました"); }
         }
@@ -202,6 +207,8 @@ public final class ProbeService extends Service {
     };
 
     private void release() {
+        receiving = false;
+        activeAddress = "";
         if (live != null) { live.close(); live = null; }
         liveStatus = "PC転送停止";
         BluetoothGatt client = gatt;

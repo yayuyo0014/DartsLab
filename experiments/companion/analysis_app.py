@@ -9,8 +9,8 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHeaderView, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
+    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout, QHeaderView, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -18,6 +18,7 @@ from app.core.events import EventKind
 from experiments.companion.analysis_runtime import AnalysisRuntime, Metrics
 from experiments.companion.header_display import HeaderDisplay
 from experiments.companion.header_frames import locate_tesseract
+from experiments.companion.play_launcher import DEFAULT_OPTIONS, PlayLauncher, find_scrcpy, parse_options
 
 STYLE = """
 QMainWindow, QWidget { background: #101820; color: #e4edf5; font-size: 13px; }
@@ -52,6 +53,8 @@ class AnalysisWindow(QMainWindow):
         self.metrics = Metrics()
         self.header_display = HeaderDisplay(self.settings.value("solo_change_preview", True, type=bool))
         self.runtime = None
+        self.launcher = None
+        self.launch_messages = queue.SimpleQueue()
         self.messages = queue.SimpleQueue()
         self.run_id = 0
         self.closing = False
@@ -67,10 +70,14 @@ class AnalysisWindow(QMainWindow):
         layout.addWidget(title)
 
         controls = QHBoxLayout()
-        self.start_btn = QPushButton("USB受信開始")
-        self.start_btn.setObjectName("primary")
-        self.start_btn.clicked.connect(self.start)
-        self.stop_btn = QPushButton("停止")
+        self.play_btn = QPushButton("▶ プレイ開始")
+        self.play_btn.setObjectName("primary")
+        self.play_btn.clicked.connect(self.play)
+        self.start_btn = QPushButton("USB受信のみ")
+        self.start_btn.clicked.connect(lambda: self.start())
+        self.launch_settings_btn = QPushButton("起動設定")
+        self.launch_settings_btn.clicked.connect(self.launch_settings)
+        self.stop_btn = QPushButton("終了・停止")
         self.stop_btn.clicked.connect(self.stop)
         self.stop_btn.setEnabled(False)
         self.engine_btn = QPushButton("OCRエンジンを選択")
@@ -78,7 +85,7 @@ class AnalysisWindow(QMainWindow):
         install_btn = QPushButton("Tesseractの導入")
         install_btn.clicked.connect(lambda: QDesktopServices.openUrl(
             QUrl("https://tesseract-ocr.github.io/tessdoc/Installation.html")))
-        for button in (self.start_btn, self.stop_btn, self.engine_btn, install_btn):
+        for button in (self.play_btn, self.stop_btn, self.launch_settings_btn, self.start_btn, self.engine_btn, install_btn):
             controls.addWidget(button)
         controls.addStretch()
         layout.addLayout(controls)
@@ -88,6 +95,8 @@ class AnalysisWindow(QMainWindow):
         self.solo_preview.toggled.connect(self.set_solo_preview)
         layout.addWidget(self.solo_preview)
 
+        self.launch_status = caption("一括起動: 停止中")
+        layout.addWidget(self.launch_status)
         self.ble_status = caption("投球通知: 停止中")
         self.image_status = caption("画像転送: 停止中")
         self.engine_status = caption("")
@@ -168,9 +177,91 @@ class AnalysisWindow(QMainWindow):
         path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    def start(self):
-        if self.runtime is not None and any(t.is_alive() for t in self.runtime.threads):
+    def launch_settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("プレイ開始の設定")
+        dialog.resize(630, 250)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("scrcpyの実行ファイル"))
+        row = QHBoxLayout()
+        exe = QLineEdit(self.settings.value("scrcpy_path", "", type=str)
+                        or find_scrcpy() or "")
+        row.addWidget(exe, 1)
+        browse = QPushButton("選択")
+        def select():
+            path, _ = QFileDialog.getOpenFileName(dialog, "scrcpy.exeを選択", exe.text(),
+                                                 "実行ファイル (*.exe);;すべて (*)")
+            if path:
+                exe.setText(path)
+        browse.clicked.connect(select)
+        row.addWidget(browse)
+        layout.addLayout(row)
+        layout.addWidget(QLabel("scrcpyオプション（接続先と公式アプリは自動指定）"))
+        options = QLineEdit(self.settings.value("scrcpy_options", DEFAULT_OPTIONS, type=str))
+        layout.addWidget(options)
+        reset = QPushButton("既定に戻す")
+        reset.clicked.connect(lambda: options.setText(DEFAULT_OPTIONS))
+        layout.addWidget(reset)
+        restart = QCheckBox("開始前に公式アプリを再起動する（プレイ中の試合は中断されます）")
+        restart.setChecked(self.settings.value("restart_official", False, type=bool))
+        layout.addWidget(restart)
+        layout.addWidget(caption("初回はPixel側のProbeで自分のボードを登録し、PC一括起動を許可してください。"))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        def save():
+            try:
+                parse_options(options.text())
+                path = find_scrcpy(exe.text().strip())
+                if path is None:
+                    raise ValueError("scrcpy.exeを選択してください")
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "起動設定", str(exc))
+                return
+            self.settings.setValue("scrcpy_path", path)
+            self.settings.setValue("scrcpy_options", options.text())
+            self.settings.setValue("restart_official", restart.isChecked())
+            dialog.accept()
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def play(self):
+        if self.runtime is not None or self.launcher is not None:
             return
+        exe = find_scrcpy(self.settings.value("scrcpy_path", "", type=str) or None)
+        if exe is None:
+            if not self.launch_settings():
+                return
+            exe = find_scrcpy(self.settings.value("scrcpy_path", "", type=str) or None)
+            if exe is None:
+                return
+        self.settings.setValue("scrcpy_path", exe)
+        options = self.settings.value("scrcpy_options", DEFAULT_OPTIONS, type=str)
+        try:
+            parse_options(options)
+        except ValueError as exc:
+            QMessageBox.warning(self, "起動設定", str(exc))
+            return
+        self.launcher = PlayLauncher(exe, options, lambda kind, value: self.launch_messages.put((kind, value)),
+                                     restart_official=self.settings.value("restart_official", False, type=bool))
+        self.launch_status.setText("一括起動: 準備中")
+        self._controls()
+        self.launcher.start()
+
+    def _controls(self):
+        busy = self.runtime is not None or self.launcher is not None
+        available = not busy and not self.closing
+        self.play_btn.setEnabled(available)
+        self.start_btn.setEnabled(available)
+        self.engine_btn.setEnabled(available)
+        self.launch_settings_btn.setEnabled(available)
+        stopping = ((self.runtime is not None and self.runtime.stop_event.is_set())
+                    or (self.launcher is not None and self.launcher.stop_event.is_set()))
+        self.stop_btn.setEnabled(busy and not stopping and not self.closing)
+
+    def start(self, *, adb=None, serial=None):
+        if self.runtime is not None:
+            return False
         self.run_id += 1
         token = self.run_id
         self.metrics = Metrics()
@@ -183,7 +274,7 @@ class AnalysisWindow(QMainWindow):
         self.ble_status.setText("投球通知の受信待ち")
         self.image_status.setText("PC画像転送待ち")
         self.runtime = AnalysisRuntime(lambda kind, value: self.messages.put((token, kind, value)),
-                                       engine=self.engine_path)
+                                       engine=self.engine_path, adb=adb, serial=serial)
         try:
             self.runtime.start()
         except (OSError, RuntimeError, ValueError) as exc:
@@ -191,13 +282,15 @@ class AnalysisWindow(QMainWindow):
             self.runtime = None
             self.ble_status.setText("停止中")
             self.image_status.setText("停止中")
-            return
+            self._controls()
+            return False
         self.save_status.setText(f"保存先: {self.runtime.paths['throws'].parent.resolve()}（投球・OCR・試合境界のCSV）")
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.engine_btn.setEnabled(False)
+        self._controls()
+        return True
 
     def stop(self):
+        if self.launcher:
+            self.launcher.stop()
         if self.runtime:
             self.runtime.stop()
             self.header_display.reset()
@@ -207,9 +300,28 @@ class AnalysisWindow(QMainWindow):
             self.game_status.setText("試合記録: 停止中")
             self.ble_status.setText("投球通知: 停止処理中")
             self.image_status.setText("画像転送: 停止処理中")
-            self.stop_btn.setEnabled(False)
+        self._controls()
 
     def drain(self):
+        for _ in range(30):
+            try:
+                kind, value = self.launch_messages.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                self.launch_status.setText(value)
+            elif kind == "ready":
+                if self.launcher and not self.launcher.stop_event.is_set() and not self.closing:
+                    if not self.start(adb=value[0], serial=value[1]):
+                        self.launcher.stop()
+            elif kind == "done":
+                if self.runtime and not self.runtime.stop_event.is_set():
+                    self.stop()
+        if self.launcher is not None and not self.launcher.alive:
+            # The worker enqueues done before exiting. Runtime cleanup also
+            # waits for the existing worker threads below.
+            self.launcher = None
+            self._controls()
         for _ in range(250):
             try:
                 token, kind, value = self.messages.get_nowait()
@@ -248,9 +360,6 @@ class AnalysisWindow(QMainWindow):
             if self.header_status.text() != status:
                 self.header_status.setText(status)
         if self.runtime and not any(t.is_alive() for t in self.runtime.threads):
-            self.start_btn.setEnabled(not self.closing)
-            self.stop_btn.setEnabled(False)
-            self.engine_btn.setEnabled(not self.closing)
             self.ble_status.setText("投球通知: 停止中")
             self.image_status.setText("画像転送: 停止中")
             self.runtime = None
@@ -259,8 +368,9 @@ class AnalysisWindow(QMainWindow):
             self.values["round"].setText("—")
             self.header_status.setText("停止中")
             self.game_status.setText("試合記録: 停止中")
-            if self.closing:
-                self.close()
+            self._controls()
+        if self.closing and self.runtime is None and self.launcher is None:
+            self.close()
 
     def add_throw(self, reading):
         event = reading.event
@@ -290,7 +400,7 @@ class AnalysisWindow(QMainWindow):
             self.table.removeRow(self.table.rowCount() - 1)
 
     def closeEvent(self, event):
-        if self.runtime and any(t.is_alive() for t in self.runtime.threads):
+        if self.runtime is not None or self.launcher is not None:
             self.closing = True
             self.stop()
             event.ignore()

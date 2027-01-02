@@ -38,8 +38,8 @@ import java.util.List;
 public final class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final List<BluetoothDevice> devices = new ArrayList<>();
-    private TextView status, liveStatus, count, log, listHint, gameTextStatus, ocrStatus;
-    private Button refresh, start, stop, export, startGameText, stopGameText, startOcr, stopOcr;
+    private TextView status, liveStatus, count, log, listHint, gameTextStatus, ocrStatus, pcLaunchStatus;
+    private Button refresh, start, stop, export, startGameText, stopGameText, startOcr, stopOcr, allowPc;
     private Spinner choice, ocrIntervalChoice;
     private final int[] ocrIntervals = HeaderOcrProbe.pollOptions();
     private static final String OCR_PREFS = "ocr_transfer", OCR_INTERVAL = "poll_ms";
@@ -79,8 +79,19 @@ public final class MainActivity extends Activity {
         choice = new Spinner(this);
         root.addView(choice, new LinearLayout.LayoutParams(-1, dp(56)));
         start = button(root, "通知だけ受信する", this::startProbe);
-        stop = button(root, "受信を停止", () -> startService(
-                new Intent(this, ProbeService.class).setAction(ProbeService.STOP)));
+        stop = button(root, "受信を停止", () -> {
+            PcLaunchActivity.releaseBleOwnership();
+            startService(new Intent(this, ProbeService.class).setAction(ProbeService.STOP));
+        });
+        TextView pcHeading = text(root, "PC一括起動（初回設定）", 18);
+        pcHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        pcLaunchStatus = text(root, "", 14);
+        allowPc = button(root, "PC一括起動を許可（選択中のボード）", this::approvePc);
+        button(root, "PC一括起動の許可を取り消す", () -> {
+            PcLaunchActivity.prefs(this).edit().remove(PcLaunchActivity.ADDRESS).apply();
+            PcLaunchActivity.stopOwned(this);
+            render();
+        });
         count = text(root, "", 20);
         export = button(root, "最新CSVを書き出す", this::exportLatest);
         TextView ocrHeading = text(root, "PC OCR用画像転送テスト", 18);
@@ -122,12 +133,14 @@ public final class MainActivity extends Activity {
                             + "PC未接続時は撮影せず、停止していなければ再接続後に再開します。使用後は「PC画像転送を停止」を押してください。")
                     .setNegativeButton("キャンセル", null)
                     .setPositiveButton("検証開始", (dialog, which) -> {
+                        PcLaunchActivity.releaseOcrOwnership();
                         GameTextProbeService.stopInspection();
                         if (!HeaderOcrProbeService.startInspection(pollMs)) toast("PC画像転送のユーザー補助を有効にしてください");
                         render();
                     }).show();
         });
         stopOcr = button(root, "PC画像転送を停止", () -> {
+            PcLaunchActivity.releaseOcrOwnership();
             HeaderOcrProbeService.stopInspection();
             render();
         });
@@ -139,6 +152,7 @@ public final class MainActivity extends Activity {
             }
         });
         button(root, "PC画像転送のユーザー補助を無効化", () -> {
+            PcLaunchActivity.releaseOcrOwnership();
             HeaderOcrProbeService.disableInspectionService();
             render();
         });
@@ -263,10 +277,30 @@ public final class MainActivity extends Activity {
                 .setNegativeButton("キャンセル", null)
                 .setPositiveButton("はい、受信開始", (dialog, which) -> {
                     try {
+                        PcLaunchActivity.releaseBleOwnership();
                         startForegroundService(new Intent(this, ProbeService.class)
                                 .setAction(ProbeService.START)
                                 .putExtra(ProbeService.EXTRA_ADDRESS, d.getAddress()));
                     } catch (Exception e) { toast("開始失敗: " + e.getMessage()); }
+                }).show();
+    }
+
+    private void approvePc() {
+        int index = choice.getSelectedItemPosition();
+        if (index < 0 || index >= devices.size()) return;
+        BluetoothDevice selected = devices.get(index);
+        String address = selected.getAddress();
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("PCからの一括起動を許可")
+                .setMessage("選択中の自分のDARTSLIVE HOME（" + address + "）を登録します。"
+                        + "\n\n今後、USBデバッグ許可済みのPCで「プレイ開始」を押したとき、"
+                        + "登録ボードの既存接続から投球通知を受信し、公式アプリの左上と必要な演出バーだけをPCへ転送できます。"
+                        + "画像は保存せず、PC未接続時は撮影しません。ユーザー補助・Bluetooth権限は必要です。"
+                        + "いつでもこの画面から取り消せます。")
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("許可する", (dialog, which) -> {
+                    PcLaunchActivity.prefs(this).edit().putString(PcLaunchActivity.ADDRESS, address).apply();
+                    render();
                 }).show();
     }
 
@@ -292,6 +326,11 @@ public final class MainActivity extends Activity {
         choice.setEnabled(!active);
         start.setEnabled(!active && !devices.isEmpty());
         stop.setEnabled(active);
+        allowPc.setEnabled(!devices.isEmpty()
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED);
+        pcLaunchStatus.setText(PcLaunchActivity.prefs(this).getString(PcLaunchActivity.ADDRESS, "").isEmpty()
+                ? "未許可：PC一括起動を使う場合のみ自分の接続済みボードを登録"
+                : "登録済み：PCのプレイ開始から起動できます");
         export.setEnabled(!active && newestFile() != null);
         boolean ocrInspecting = HeaderOcrProbeService.inspecting();
         startOcr.setEnabled(HeaderOcrProbeService.supported() && HeaderOcrProbeService.connected() && !ocrInspecting);

@@ -159,7 +159,7 @@ class AnalysisRuntime:
                     try:
                         with self._connection(DEVICE_PORT) as sock:
                             for reading in read_connection(sock, self.history,
-                                    on_connect=lambda _: self._status("ble", "投球受信 接続済み")):
+                                    on_connect=lambda _: self._status("ble", "投球USB: 接続済み・命中通知待ち")):
                                 if self.stop_event.is_set():
                                     break
                                 e = reading.event
@@ -174,9 +174,12 @@ class AnalysisRuntime:
                                     self._status("ble", f"投球保存失敗: {exc}")
                                     return
                                 self.emit("throw", reading)
+                                self._status("ble", "投球USB: 受信中・最新通知 "
+                                             + e.received_at.astimezone().strftime("%H:%M:%S"))
+                        self._status("ble", "投球USB: 切断・再接続待ち（Pixelの通知受信を確認）")
                     except (OSError, ValueError, KeyError, TypeError, EOFError, OverflowError,
                             subprocess.SubprocessError) as exc:
-                        self._status("ble", f"投球通知の受信待ち: {type(exc).__name__}")
+                        self._status("ble", f"投球通知の受信待ち: {type(exc).__name__}（Pixelの通知だけ受信するを確認）")
                     self.stop_event.wait(1.5)
         except OSError as exc:
             self._status("ble", f"投球保存失敗: {exc}")
