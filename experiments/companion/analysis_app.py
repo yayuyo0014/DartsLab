@@ -118,8 +118,10 @@ class AnalysisWindow(QMainWindow):
             self.values[key] = v
             grid.addWidget(panel, i // 3, i % 3)
         layout.addLayout(grid)
-        self.header_status = caption("OCR未確認・ゲームの自動開始/終了判定はまだ行わない")
+        self.header_status = caption("OCR未確認")
         layout.addWidget(self.header_status)
+        self.game_status = caption("試合記録: 停止中")
+        layout.addWidget(self.game_status)
 
         layout.addWidget(QLabel("ライブ通知履歴"))
         self.table = QTableWidget(0, 6)
@@ -177,6 +179,7 @@ class AnalysisWindow(QMainWindow):
         for key in self.values:
             self.values[key].setText("0" if key == "hits" else "—")
         self.header_status.setText("ゲーム名・ラウンドの候補を待っています")
+        self.game_status.setText("試合記録: 画面認識待ち")
         self.ble_status.setText("投球通知の受信待ち")
         self.image_status.setText("PC画像転送待ち")
         self.runtime = AnalysisRuntime(lambda kind, value: self.messages.put((token, kind, value)),
@@ -189,7 +192,7 @@ class AnalysisWindow(QMainWindow):
             self.ble_status.setText("停止中")
             self.image_status.setText("停止中")
             return
-        self.save_status.setText(f"保存先: {self.runtime.paths['throws'].parent.resolve()}")
+        self.save_status.setText(f"保存先: {self.runtime.paths['throws'].parent.resolve()}（投球・OCR・試合境界のCSV）")
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.engine_btn.setEnabled(False)
@@ -201,6 +204,7 @@ class AnalysisWindow(QMainWindow):
             self.values["mode"].setText("—")
             self.values["round"].setText("—")
             self.header_status.setText("停止中")
+            self.game_status.setText("試合記録: 停止中")
             self.ble_status.setText("投球通知: 停止処理中")
             self.image_status.setText("画像転送: 停止処理中")
             self.stop_btn.setEnabled(False)
@@ -223,6 +227,8 @@ class AnalysisWindow(QMainWindow):
                 self.header_display.observe_banner(event, elapsed, time.monotonic())
             elif kind == "header_clear":
                 self.header_display.interrupted()
+            elif kind == "game_status":
+                self.game_status.setText(value)
             elif kind == "ble":
                 self.ble_status.setText(value)
             elif kind == "image":
@@ -238,7 +244,7 @@ class AnalysisWindow(QMainWindow):
             for key, value in (("mode", mode), ("round", round_text)):
                 if self.values[key].text() != value:
                     self.values[key].setText(value)
-            status = view.status + "　|　ゲームの開始/終了は未判定"
+            status = view.status
             if self.header_status.text() != status:
                 self.header_status.setText(status)
         if self.runtime and not any(t.is_alive() for t in self.runtime.threads):
@@ -252,6 +258,7 @@ class AnalysisWindow(QMainWindow):
             self.values["mode"].setText("—")
             self.values["round"].setText("—")
             self.header_status.setText("停止中")
+            self.game_status.setText("試合記録: 停止中")
             if self.closing:
                 self.close()
 

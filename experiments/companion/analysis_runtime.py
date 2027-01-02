@@ -7,7 +7,7 @@ import socket
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,6 +15,7 @@ from app.core.events import EventKind
 from experiments.companion.header_frames import (
     DEVICE_CROP_PORT, HeaderStability, check_tesseract, locate_tesseract, no_console, read_header_frames, recognize_frame,
 )
+from experiments.companion.game_lifecycle import FrameStamp, GameEvent, GameLifecycle
 from experiments.companion.receive_pixel import DEVICE_PORT, StreamHistory, locate_adb, read_connection
 
 
@@ -88,7 +89,7 @@ class AnalysisRuntime:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         suffix = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         self.paths = {name: self.data_dir / f"analysis-{name}-{suffix}.csv"
-                      for name in ("throws", "header")}
+                      for name in ("throws", "header", "games")}
         # OCR may not be installed; BLE input remains usable.
         try:
             self.engine = locate_tesseract(self.engine)
@@ -227,6 +228,7 @@ class AnalysisRuntime:
 
     def _ocr(self):
         if not self.engine:
+            self._status("game_status", "試合記録: OCRエンジン未設定")
             return
         last_generation = None
         consecutive_errors = 0
@@ -234,54 +236,100 @@ class AnalysisRuntime:
             check_tesseract(self.engine)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             self._status("ocr", f"OCRエンジン準備失敗: {exc}")
+            self._status("game_status", "試合記録: OCR準備失敗")
             self.image_stop.set()
             return
+        tracker = GameLifecycle()
         try:
-            with self.paths["header"].open("x", encoding="utf-8-sig", newline="") as f:
+            with self.paths["header"].open("x", encoding="utf-8-sig", newline="") as f, ExitStack() as files:
                 writer = csv.writer(f)
                 writer.writerow(["received_utc", "pixel_epoch_ms", "frame_sequence", "mode_candidate",
                                  "round", "max_round", "confirmed_twice", "ocr_ms", "layout_hint",
-                                 "banner_kind", "banner_round"])
+                                 "banner_kind", "banner_round", "pixel_elapsed_ns", "display_id",
+                                 "generation"])
                 f.flush()
+                game_writer = None
+                try:
+                    game_file = files.enter_context(self.paths["games"].open("x", encoding="utf-8-sig", newline=""))
+                    game_writer = csv.writer(game_file)
+                    game_writer.writerow(["detected_utc", *GameEvent.CSV_COLUMNS])
+                    game_file.flush()
+                except (OSError, csv.Error) as exc:
+                    game_writer = None
+                    self._status("game_status", f"試合記録の保存失敗: {exc}（投球・OCR記録は継続）")
+
+                def publish(events):
+                    nonlocal game_writer
+                    if game_writer is None:
+                        return
+                    try:
+                        for event in events:
+                            game_writer.writerow([datetime.now(timezone.utc).isoformat(), *event.csv_row()])
+                        if events:
+                            game_file.flush()
+                    except (OSError, csv.Error) as exc:
+                        game_writer = None
+                        self._status("game_status", f"試合記録の保存失敗: {exc}（投球・OCR記録は継続）")
+                        return
+                    self._status("game_status", tracker.status_text)
+
                 self.ocr_ready.set()
-                while not self.stop_event.is_set():
-                    try:
-                        generation, frame = self.frames.get(timeout=0.5)
-                    except queue.Empty:
-                        continue
-                    if generation != last_generation:
-                        self.stability.reset()
-                        last_generation = generation
-                    frame_epoch, frame_sequence = frame.epoch_ms, frame.sequence
-                    try:
-                        reading, banner, elapsed = recognize_frame(frame, self.engine)
-                    except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
-                        consecutive_errors += 1
-                        self.stability.reset()
-                        self._status("ocr", f"OCRエラー: {exc}")
-                        self._status("header_clear", None)
-                        if consecutive_errors >= 3:
-                            self.image_stop.set()
-                            self._status("ocr", "OCRが連続3回失敗したため画像受信を停止。設定確認後に再起動してください。")
-                            return
-                        continue
-                    finally:
-                        del frame
-                    consecutive_errors = 0
-                    with self.generation_lock:
-                        if generation != self.generation or self.stop_event.is_set():
-                            self.stability.reset()
+                publish([])
+                try:
+                    while not self.stop_event.is_set():
+                        with self.generation_lock:
+                            if last_generation is not None and self.generation != last_generation:
+                                publish(tracker.gap("capture_gap"))
+                                self.stability.reset()
+                                last_generation = self.generation
+                        try:
+                            generation, frame = self.frames.get(timeout=0.5)
+                        except queue.Empty:
                             continue
-                        confirmed = self.stability.accept(reading)
-                        writer.writerow([datetime.now(timezone.utc).isoformat(), frame_epoch,
-                                         frame_sequence, reading.mode or "", reading.round or "",
-                                         reading.max_round or "", bool(confirmed), elapsed, reading.layout_hint,
-                                         banner.kind if banner else "", banner.round if banner and banner.round else ""])
-                        f.flush()
-                        if banner is not None:
-                            self.emit("banner", (banner, elapsed))
-                        else:
-                            self.emit("header", (reading, confirmed, elapsed))
+                        if generation != last_generation:
+                            if last_generation is not None:
+                                publish(tracker.gap("capture_gap"))
+                            self.stability.reset()
+                            last_generation = generation
+                        stamp = FrameStamp(frame.epoch_ms, frame.elapsed_ns, frame.sequence,
+                                           frame.display_id, generation)
+                        try:
+                            reading, banner, elapsed = recognize_frame(frame, self.engine)
+                        except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
+                            consecutive_errors += 1
+                            self.stability.reset()
+                            publish(tracker.gap("ocr_error"))
+                            self._status("ocr", f"OCRエラー: {exc}")
+                            self._status("header_clear", None)
+                            if consecutive_errors >= 3:
+                                self.image_stop.set()
+                                self._status("ocr", "OCRが連続3回失敗したため画像受信を停止。設定確認後に再起動してください。")
+                                return
+                            continue
+                        finally:
+                            del frame
+                        consecutive_errors = 0
+                        with self.generation_lock:
+                            if generation != self.generation or self.stop_event.is_set():
+                                self.stability.reset()
+                                continue
+                            confirmed = self.stability.accept(reading)
+                            writer.writerow([datetime.now(timezone.utc).isoformat(), stamp.epoch_ms,
+                                             stamp.sequence, reading.mode or "", reading.round or "",
+                                             reading.max_round or "", bool(confirmed), elapsed, reading.layout_hint,
+                                             banner.kind if banner else "", banner.round if banner and banner.round else "",
+                                             stamp.elapsed_ns, stamp.display_id, stamp.generation])
+                            f.flush()
+                            if banner is not None:
+                                self.emit("banner", (banner, elapsed))
+                            else:
+                                self.emit("header", (reading, confirmed, elapsed))
+                            publish(tracker.observe(reading, banner, stamp))
+                finally:
+                    # Even when stopping or raw OCR writes fail, keep the
+                    # last observed game as interrupted instead of completed.
+                    publish(tracker.stop())
         except (OSError, csv.Error) as exc:
             self._status("ocr", f"OCR結果保存失敗: {exc}")
             self.image_stop.set()
+            self._status("game_status", "試合記録: OCR停止")

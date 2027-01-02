@@ -243,7 +243,7 @@ class HeaderDisplay:
                         self.round_preview = RoundPreview(self.mode.value, current + 1, maximum, now)
                         self.round_guard = None
             return
-        if event.kind == "round_over":
+        if event.kind in ("round_over", "game_shot", "game_over", "finish"):
             self.round_guard = None
             self.round_preview = None
             self.change_latched = True
