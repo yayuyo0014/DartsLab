@@ -135,7 +135,8 @@ class HeaderDisplayTests(unittest.TestCase):
         self.observe(parse_header("701\n10/15 ROUND"),5)
         self.assertEqual(self.display.view(5).header.round,10)
 
-    def test_change_over_do_not_increment(self):
+    def test_change_over_do_not_increment_in_multiplayer(self):
+        self.display.set_solo_prediction(False)
         self.confirm()
         self.display.observe_banner(BannerEvent("change"),100,2)
         self.assertEqual(self.display.view(2).header,self.a)
@@ -143,6 +144,118 @@ class HeaderDisplayTests(unittest.TestCase):
         self.display.observe_banner(BannerEvent("round_over"),120,3)
         self.assertEqual(self.display.view(3).header,self.a)
         self.assertIn("ROUND OVER",self.display.view(3).status)
+
+    def test_solo_change_predicts_once_and_matching_header_confirms(self):
+        self.confirm()
+        change = BannerEvent("change")
+        self.display.observe_banner(change,100,2)
+        self.assertEqual(self.display.view(2).header,self.b)
+        self.assertIn("仮表示",self.display.view(2).status)
+        self.assertEqual(self.display.round.value,(1,15))  # actual reading untouched
+        for t in (2.5,3,3.5):
+            self.display.observe_banner(change,100,t)
+            self.assertEqual(self.display.view(t).header,self.b)
+        self.display.observe_banner(BannerEvent("round",2),100,4)
+        self.assertEqual(self.display.view(4).header,self.b)
+        self.assertIsNotNone(self.display.round_preview)
+        self.observe(self.b,5)
+        self.assertIsNone(self.display.round_preview)
+        self.assertEqual(self.display.round.value,(2,15))
+        self.assertIn("左上で確認 2/15",self.display.view(5).status)
+        # A repeated animation before two regular readings cannot advance again.
+        self.display.observe_banner(change,100,5.2)
+        self.assertEqual(self.display.view(5.2).header,self.b)
+        self.observe(self.b,6)
+        self.observe(self.b,7)
+        self.display.observe_banner(change,100,8)
+        self.assertEqual(self.display.view(8).header.round,3)
+
+    def test_conflicting_left_number_wins_after_two_clean_reads(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.assertEqual(self.display.view(2).header.round,2)
+        self.observe(self.a,3)
+        self.assertEqual(self.display.view(3).header.round,2)
+        self.observe(self.a,4)
+        self.assertEqual(self.display.view(4).header.round,1)
+        self.assertIn("左上優先",self.display.view(4).status)
+        self.assertIsNone(self.display.round_preview)
+        # The corrected value is the base for the next CHANGE.
+        self.display.observe_banner(BannerEvent("change"),100,5)
+        self.assertEqual(self.display.view(5).header.round,2)
+
+    def test_matching_after_single_wrong_header(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.observe(parse_header("701\n7/15 ROUND"),3)
+        self.observe(self.b,4)
+        self.assertEqual(self.display.view(4).header,self.b)
+        self.assertIsNone(self.display.round_preview)
+
+    def test_change_at_final_round_and_unknown_context(self):
+        self.display.observe_banner(BannerEvent("change"),100,0)
+        self.assertIsNone(self.display.view(0).header)
+        last=parse_header("COUNT-UP\n8/8 ROUND")
+        self.observe(last,1)
+        self.observe(last,2)
+        self.display.observe_banner(BannerEvent("change"),100,3)
+        self.assertEqual(self.display.view(3).header,last)
+        self.assertIsNone(self.display.round_preview)
+        self.display.observe_banner(BannerEvent("round_over"),100,4)
+        self.assertEqual(self.display.view(4).header,last)
+
+    def test_preview_clears_on_menu_and_mode_change(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        menu=GameHeader(None,None,None,"menu_like")
+        self.observe(menu,3)
+        self.observe(menu,4)
+        self.assertIsNone(self.display.view(4).header)
+        self.observe(self.c,5)
+        self.assertEqual(self.display.view(5).header,self.c)
+        self.assertIsNone(self.display.round_preview)
+
+    def test_round_strip_can_reconcile_without_title_if_maximum_matches(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.observe(parse_header("2/15 ROUND"),3)
+        self.assertEqual(self.display.view(3).header,self.b)
+        self.assertIsNone(self.display.round_preview)
+        self.assertIn("左上で確認",self.display.view(3).status)
+        self.observe(self.b,4)
+        self.display.observe_banner(BannerEvent("change"),100,5)
+        self.observe(parse_header("2/15 ROUND"),6)
+        self.observe(parse_header("2/15 ROUND"),7)
+        self.assertEqual(self.display.view(7).header,self.b)
+        self.assertIn("左上優先",self.display.view(7).status)
+
+    def test_round_only_with_different_max_does_not_replace_preview(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.observe(parse_header("2/8 ROUND"),3)
+        self.observe(parse_header("2/8 ROUND"),4)
+        self.assertEqual(self.display.view(4).header,self.b)
+        self.assertIsNotNone(self.display.round_preview)
+
+    def test_preview_disabled_without_changing_actual_round(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.assertEqual(self.display.view(2).header,self.b)
+        self.display.set_solo_prediction(False)
+        self.assertEqual(self.display.view(2).header,self.a)
+        self.display.reset()
+        self.assertFalse(self.display.solo_prediction)
+
+    def test_preview_expires_and_disconnect_discards_it(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.display.interrupted()
+        self.assertEqual(self.display.view(3).header,self.a)
+        self.observe(self.a,4)
+        self.observe(self.a,5)
+        self.display.observe_banner(BannerEvent("change"),100,6)
+        self.assertEqual(self.display.view(6).header,self.b)
+        self.assertIsNone(self.display.view(14).header)
 
     def test_banner_jump_and_out_of_range(self):
         self.confirm()

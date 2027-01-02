@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGridLayout, QHeaderView, QHBoxLayout,
+    QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHeaderView, QHBoxLayout,
     QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
@@ -50,7 +50,7 @@ class AnalysisWindow(QMainWindow):
         self.settings = QSettings("DartsLab", "Analysis")
         self.engine_path = self.settings.value("tesseract", "", type=str) or None
         self.metrics = Metrics()
-        self.header_display = HeaderDisplay()
+        self.header_display = HeaderDisplay(self.settings.value("solo_change_preview", True, type=bool))
         self.runtime = None
         self.messages = queue.SimpleQueue()
         self.run_id = 0
@@ -82,6 +82,11 @@ class AnalysisWindow(QMainWindow):
             controls.addWidget(button)
         controls.addStretch()
         layout.addLayout(controls)
+        self.solo_preview = QCheckBox("ソロ：CHANGEで次ラウンドを仮表示")
+        self.solo_preview.setChecked(self.header_display.solo_prediction)
+        self.solo_preview.setToolTip("対戦ではOFF。左上のラウンドが読めたら照合します。")
+        self.solo_preview.toggled.connect(self.set_solo_preview)
+        layout.addWidget(self.solo_preview)
 
         self.ble_status = caption("投球通知: 停止中")
         self.image_status = caption("画像転送: 停止中")
@@ -136,6 +141,10 @@ class AnalysisWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.drain)
         self.timer.start(100)
+
+    def set_solo_preview(self, enabled: bool):
+        self.header_display.set_solo_prediction(enabled)
+        self.settings.setValue("solo_change_preview", enabled)
 
     def refresh_engine(self):
         try:
