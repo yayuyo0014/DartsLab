@@ -243,6 +243,11 @@ class HeaderDisplay:
                         self.round_preview = RoundPreview(self.mode.value, current + 1, maximum, now)
                         self.round_guard = None
             return
+        if event.kind == "bust":
+            # A BUST can precede CHANGE, but is not itself a round advance.
+            self.round_preview = None
+            self.round_guard = None
+            return
         if event.kind in ("round_over", "game_shot", "game_over", "finish"):
             self.round_guard = None
             self.round_preview = None
@@ -304,6 +309,8 @@ class HeaderDisplay:
             status = "新しいOCR結果待ち（Pixelの画像転送状態を確認）"
         elif self.layout_hint == "banner":
             status = "演出中・ゲーム名を維持"
+        elif self.layout_hint == "locked_mode":
+            status = "認識済みの試合名を保持・OCR候補を再確認中"
         elif self.layout_hint == "menu_like":
             status = "メニュー候補・ゲーム画面の認識待ち"
             if header is not None:
@@ -328,7 +335,7 @@ class HeaderDisplay:
             status = f"次ラウンド仮表示 {preview.number}/{preview.maximum}・左上で確認待ち"
         if self.elapsed_ms is not None and self.ocr_at is not None:
             profile = {"blue_header": "青帯/複数行OCR", "red_header": "赤帯/数字OCR",
-                       "menu_like": "メニュー候補", "banner": "中央演出OCR", "unknown": "通常OCR"}.get(self.layout_hint, "通常OCR")
+                       "menu_like": "メニュー候補", "banner": "中央演出OCR", "locked_mode": "試合名固定", "unknown": "通常OCR"}.get(self.layout_hint, "通常OCR")
             status = f"PC OCR {self.elapsed_ms}ms　|　{profile}　|　{status}"
         if (self.last_banner is not None and self.banner_at is not None
                 and now - self.banner_at < self.CHANGE_SECONDS):

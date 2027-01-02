@@ -80,6 +80,16 @@ class HeaderDisplayTests(unittest.TestCase):
         self.assertEqual(self.display.view(4).header, self.b)
         self.assertIn("確認済み", self.display.view(4).status)
 
+    def test_locked_title_status_and_bust(self):
+        self.confirm()
+        self.observe(GameHeader("701", 1, 15, "locked_mode"), 2)
+        self.assertIn("認識済みの試合名を保持", self.display.view(2).status)
+        self.display.observe_banner(BannerEvent("bust"), 100, 3)
+        self.assertEqual(self.display.view(3).header, self.a)
+        self.assertIn("BUST", self.display.view(3).status)
+        self.display.observe_banner(BannerEvent("change"), 100, 4)
+        self.assertEqual(self.display.view(4).header.round, 2)
+
     def test_one_false_mode_does_not_replace_confirmed(self):
         self.confirm()
         self.observe(self.c, 2)

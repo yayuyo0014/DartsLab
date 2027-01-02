@@ -323,11 +323,16 @@ class AnalysisRuntime:
                                              banner.kind if banner else "", banner.round if banner and banner.round else "",
                                              stamp.elapsed_ns, stamp.display_id, stamp.generation])
                             f.flush()
+                            events = tracker.observe(reading, banner, stamp)
                             if banner is not None:
                                 self.emit("banner", (banner, elapsed))
                             else:
-                                self.emit("header", (reading, confirmed, elapsed))
-                            publish(tracker.observe(reading, banner, stamp))
+                                # Raw values above stay unmodified for debugging;
+                                # only the on-screen view uses the locked context.
+                                display_reading = tracker.presentation_header(reading)
+                                display_confirmed = confirmed if display_reading == reading else None
+                                self.emit("header", (display_reading, display_confirmed, elapsed))
+                            publish(events)
                 finally:
                     # Even when stopping or raw OCR writes fail, keep the
                     # last observed game as interrupted instead of completed.

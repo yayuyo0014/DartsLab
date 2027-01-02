@@ -61,7 +61,7 @@ class PcAnalysisTest(unittest.TestCase):
                     next(read_header_frames(b))
 
     def test_banner_text_strict(self):
-        for text,kind,n in [("CHANGE","change",None),("ROUND10","round",10),
+        for text,kind,n in [("CHANGE","change",None),("BUST","bust",None),("ROUND10","round",10),
                             ("ROUND 1","round",1),("ROUND OVER","round_over",None)]:
             self.assertEqual(parse_banner(text),BannerEvent(kind,n))
         for text in ("", "10","TOTAL ROUND 10","ROUND0","ROUND101","ROUNDIO","CHANGE PLAYER","Round Change"):

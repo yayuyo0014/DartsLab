@@ -399,6 +399,8 @@ def parse_banner(text: str) -> BannerEvent | None:
     key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).upper())
     if key == "CHANGE":
         return BannerEvent("change")
+    if key == "BUST":
+        return BannerEvent("bust")
     ends = {"ROUNDOVER": "round_over", "GAMESHOT": "game_shot",
             "GAMEOVER": "game_over", "FINISH": "finish"}
     if key in ends:

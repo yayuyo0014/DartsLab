@@ -126,8 +126,10 @@ class LifecycleTest(unittest.TestCase):
         self.assertIsNone(self.tracker.pending_end)
         self.frame(MENU)
         self.frame(MENU)
-        end, = self.frame(MENU)
-        self.assertEqual(end.status, "interrupted")
+        menu, = self.frame(MENU)
+        self.assertEqual(menu.kind, "menu_candidate")
+        self.assertEqual(self.tracker.interrupted, 0)
+        self.assertEqual(self.tracker.stop()[0].status, "interrupted")
 
     def test_unknown_frames_never_finish_game(self):
         self.stable(2)
@@ -150,9 +152,11 @@ class LifecycleTest(unittest.TestCase):
         first, = self.stable(1)
         self.frame(MENU)
         self.frame(MENU)
-        end, = self.frame(MENU)
+        menu, = self.frame(MENU)
+        self.assertEqual((menu.kind, menu.status), ("menu_candidate", "uncertain"))
+        self.banner("round", 1)
+        end, retry = self.stable(1)
         self.assertEqual((end.kind, end.status, end.reason), ("end", "interrupted", "menu"))
-        retry, = self.stable(1)
         self.assertEqual(retry.reason, "retry")
         self.assertNotEqual(first.game_id, retry.game_id)
 
@@ -162,6 +166,8 @@ class LifecycleTest(unittest.TestCase):
         self.header(1)  # isolated misread
         self.stable(7)
         self.assertEqual(self.tracker.started, 1)
+        self.assertEqual(self.stable(1), [])  # two misreads alone do not restart
+        self.banner("round", 1)
         end, retry = self.stable(1)
         self.assertEqual((end.game_id, end.status, end.reason), (first.game_id, "interrupted", "round_reset"))
         self.assertEqual(retry.reason, "retry")
@@ -172,9 +178,91 @@ class LifecycleTest(unittest.TestCase):
         self.header(1, "501")
         self.stable(1)
         self.assertEqual(self.tracker.started, 1)
+        self.assertEqual(self.stable(1, "STANDARD CRICKET"), [])
+        for _ in range(3):
+            self.frame(MENU)
+        self.banner("round", 1)
         end, retry = self.stable(1, "STANDARD CRICKET")
         self.assertEqual((end.game_id, end.status), (first.game_id, "interrupted"))
         self.assertEqual(retry.mode, "STANDARD CRICKET")
+
+    def test_reported_case_53_numeric_flips_during_same_game(self):
+        self.stable(1, "COUNT-UP", 8)
+        self.stable(8, "COUNT-UP", 8)
+        self.banner("finish")
+        self.banner("finish")
+        original, = self.stable(1, "501", 15)
+        for i in range(53):
+            observed = "901" if i % 2 == 0 else "501"
+            number = 1 + i * 14 // 52
+            self.stable(number, observed, 15)
+            self.assertEqual(self.tracker.active.id, original.game_id)
+            self.assertEqual(self.tracker.active.mode, "501")
+            self.assertEqual(self.tracker.active.round, number)
+            self.assertEqual(self.tracker.presentation_header(GameHeader(observed, number, 15)).mode, "501")
+        self.assertEqual((self.tracker.started, self.tracker.ended, self.tracker.interrupted), (2, 1, 0))
+        self.banner("round_over")
+        self.assertEqual((self.tracker.started, self.tracker.ended, self.tracker.interrupted), (2, 2, 0))
+
+    def test_numeric_title_errors_do_not_prevent_round_confirmation(self):
+        self.stable(1, "501", 15)
+        self.header(2, "901")
+        event, = self.header(2, "501")
+        self.assertEqual((event.kind, event.mode, event.round), ("round", "501", 2))
+        self.stable(3, "901")
+        self.assertEqual(self.tracker.active.round, 3)
+        self.assertEqual(self.tracker.presentation_header(GameHeader("901", 3, 15)),
+                         GameHeader("501", 3, 15))
+        self.stable(4, "901", 5)
+        self.assertEqual(self.tracker.active.round, 3)
+        self.assertIsNone(self.tracker.presentation_header(GameHeader("901", 4, 5)).round)
+
+    def test_real_901_game_not_globally_mapped_to_501(self):
+        self.stable(1, "901")
+        self.stable(2, "501")
+        self.assertEqual((self.tracker.active.mode, self.tracker.active.round), ("901", 2))
+        self.assertEqual(self.tracker.started, 1)
+
+    def test_bust_neither_ends_nor_advances(self):
+        self.stable(1, "501")
+        self.banner("game_shot")
+        self.banner("bust")
+        self.assertIsNone(self.tracker.pending_end)
+        self.stable(1, "901")
+        self.assertEqual((self.tracker.active.mode, self.tracker.active.round), ("501", 1))
+        self.assertEqual((self.tracker.started, self.tracker.ended, self.tracker.interrupted), (1, 0, 0))
+
+    def test_menu_like_overlay_cannot_split_active_game(self):
+        self.stable(2, "501")
+        original = self.tracker.active.id
+        for _ in range(10):
+            self.frame(MENU)
+        self.assertIn("メニュー候補", self.tracker.status_text)
+        self.stable(2, "901")
+        self.assertEqual(self.tracker.active.id, original)
+        self.assertFalse(self.tracker.menu_seen)
+        self.assertEqual((self.tracker.started, self.tracker.interrupted), (1, 0))
+
+    def test_menu_and_wrong_title_on_round_one_no_split(self):
+        self.stable(1, "501")
+        for _ in range(3):
+            self.frame(MENU)
+        self.stable(1, "901")
+        self.assertEqual((self.tracker.active.mode, self.tracker.started), ("501", 1))
+
+    def test_real_menu_and_new_round_one_start(self):
+        self.stable(7, "501")
+        for _ in range(3):
+            self.frame(MENU)
+        end, start = self.stable(1, "901")
+        self.assertEqual((end.mode, end.reason, start.mode), ("501", "menu", "901"))
+        self.assertEqual(self.tracker.started, 2)
+
+    def test_numeric_misread_after_finish_does_not_reopen(self):
+        self.stable(15, "501")
+        self.banner("round_over")
+        self.assertEqual(self.stable(15, "901"), [])
+        self.assertEqual(self.tracker.started, 1)
 
     def test_same_mode_after_early_end_no_stale_reopen_at_round_one(self):
         self.stable(1)
@@ -255,6 +343,35 @@ class LifecycleRuntimeTest(unittest.TestCase):
             self.assertEqual(len(raw), 5)
             self.assertEqual(raw[-1]["banner_kind"], "round_over")
             self.assertEqual(raw[0]["pixel_elapsed_ns"], "800000000")
+
+    def test_runtime_preserves_raw_ocr_but_displays_locked_game(self):
+        with tempfile.TemporaryDirectory() as directory:
+            messages = []
+            runtime = None
+            def emit(kind, value):
+                messages.append((kind, value))
+                if kind == "game_status" and "終了検知 1" in value:
+                    runtime.stop_event.set()
+            runtime = AnalysisRuntime(emit, engine="fake", data_dir=Path(directory))
+            runtime.paths = {k: Path(directory)/f"{k}.csv" for k in ("header", "games")}
+            runtime.frames = queue.Queue()
+            readings = [(GameHeader("501", 1, 15), None, 50)]*2 + [
+                (GameHeader("901", 15, 15), None, 50),
+                (GameHeader("501", 15, 15), None, 50),
+                (EMPTY, BannerEvent("round_over"), 50)]
+            for i in range(1, len(readings)+1):
+                runtime.frames.put((0, HeaderFrame(i, 1000+i*800, i*800_000_000, 66, 1920, 1080, 403, 157, b"")))
+            with patch("experiments.companion.analysis_runtime.check_tesseract"), \
+                 patch("experiments.companion.analysis_runtime.recognize_frame", side_effect=readings):
+                runtime._ocr()
+            with runtime.paths["header"].open(encoding="utf-8-sig", newline="") as f:
+                raw = list(csv.DictReader(f))
+            self.assertEqual(raw[2]["mode_candidate"], "901")
+            self.assertEqual([v[0].mode for k,v in messages if k == "header"], ["501"]*4)
+            with runtime.paths["games"].open(encoding="utf-8-sig", newline="") as f:
+                games = list(csv.DictReader(f))
+            self.assertEqual([r["event"] for r in games], ["start", "round", "end"])
+            self.assertEqual({r["mode"] for r in games}, {"501"})
 
     def test_failure_to_open_game_csv_does_not_stop_raw_ocr(self):
         with tempfile.TemporaryDirectory() as directory:
