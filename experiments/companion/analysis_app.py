@@ -1,6 +1,7 @@
 """DartsLab's independent live-analysis desktop window (not a game client)."""
 from __future__ import annotations
 
+import os
 import queue
 import sys
 import time
@@ -9,8 +10,8 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGridLayout, QHeaderView, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
+    QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHeaderView, QHBoxLayout,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -18,7 +19,7 @@ from app.core.events import EventKind
 from experiments.companion.analysis_runtime import AnalysisRuntime, Metrics
 from experiments.companion.header_display import HeaderDisplay
 from experiments.companion.header_frames import locate_tesseract
-from experiments.companion.play_launcher import DEFAULT_OPTIONS, PlayLauncher, find_scrcpy, parse_options
+from experiments.companion.play_launcher import PlayLauncher
 
 STYLE = """
 QMainWindow, QWidget { background: #101820; color: #e4edf5; font-size: 13px; }
@@ -72,15 +73,14 @@ class AnalysisWindow(QMainWindow):
         controls = QHBoxLayout()
         self.play_btn = QPushButton("▶ プレイ開始")
         self.play_btn.setObjectName("primary")
+        self.play_btn.setToolTip("先に公式アプリを開き、ボードに接続してください。公式画面の起動・終了は行いません。")
         self.play_btn.clicked.connect(self.play)
-        self.receive_btn = QPushButton("投球通知を受信開始")
+        self.receive_btn = QPushButton("投球受信を再試行")
         self.receive_btn.setEnabled(False)
-        self.receive_btn.setToolTip("公式DARTSLIVE HOMEでボードへの接続を確認してから押す")
+        self.receive_btn.setToolTip("投球通知が受信できない場合だけ、公式アプリの接続を確認してから押す")
         self.receive_btn.clicked.connect(self.request_receive)
         self.start_btn = QPushButton("USB受信のみ")
         self.start_btn.clicked.connect(lambda: self.start())
-        self.launch_settings_btn = QPushButton("起動設定")
-        self.launch_settings_btn.clicked.connect(self.launch_settings)
         self.stop_btn = QPushButton("終了・停止")
         self.stop_btn.clicked.connect(self.stop)
         self.stop_btn.setEnabled(False)
@@ -89,7 +89,7 @@ class AnalysisWindow(QMainWindow):
         install_btn = QPushButton("Tesseractの導入")
         install_btn.clicked.connect(lambda: QDesktopServices.openUrl(
             QUrl("https://tesseract-ocr.github.io/tessdoc/Installation.html")))
-        for button in (self.play_btn, self.receive_btn, self.stop_btn, self.launch_settings_btn, self.start_btn, self.engine_btn, install_btn):
+        for button in (self.play_btn, self.receive_btn, self.stop_btn, self.start_btn, self.engine_btn, install_btn):
             controls.addWidget(button)
         controls.addStretch()
         layout.addLayout(controls)
@@ -99,7 +99,7 @@ class AnalysisWindow(QMainWindow):
         self.solo_preview.toggled.connect(self.set_solo_preview)
         layout.addWidget(self.solo_preview)
 
-        self.launch_status = caption("一括起動: 停止中")
+        self.launch_status = caption("公式アプリでボードに接続してからプレイ開始を押してください。")
         layout.addWidget(self.launch_status)
         self.ble_status = caption("投球通知: 停止中")
         self.image_status = caption("画像転送: 停止中")
@@ -181,74 +181,16 @@ class AnalysisWindow(QMainWindow):
         path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
-    def launch_settings(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("プレイ開始の設定")
-        dialog.resize(630, 250)
-        layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel("scrcpyの実行ファイル"))
-        row = QHBoxLayout()
-        exe = QLineEdit(self.settings.value("scrcpy_path", "", type=str)
-                        or find_scrcpy() or "")
-        row.addWidget(exe, 1)
-        browse = QPushButton("選択")
-        def select():
-            path, _ = QFileDialog.getOpenFileName(dialog, "scrcpy.exeを選択", exe.text(),
-                                                 "実行ファイル (*.exe);;すべて (*)")
-            if path:
-                exe.setText(path)
-        browse.clicked.connect(select)
-        row.addWidget(browse)
-        layout.addLayout(row)
-        layout.addWidget(QLabel("scrcpyオプション（接続先と公式アプリは自動指定）"))
-        options = QLineEdit(self.settings.value("scrcpy_options", DEFAULT_OPTIONS, type=str))
-        layout.addWidget(options)
-        reset = QPushButton("既定に戻す")
-        reset.clicked.connect(lambda: options.setText(DEFAULT_OPTIONS))
-        layout.addWidget(reset)
-        restart = QCheckBox("開始前に公式アプリを再起動する（プレイ中の試合は中断されます）")
-        restart.setChecked(self.settings.value("restart_official", False, type=bool))
-        layout.addWidget(restart)
-        layout.addWidget(caption("初回はPixel側のProbeで自分のボードを登録し、PC一括起動を許可してください。"))
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        def save():
-            try:
-                parse_options(options.text())
-                path = find_scrcpy(exe.text().strip())
-                if path is None:
-                    raise ValueError("scrcpy.exeを選択してください")
-            except ValueError as exc:
-                QMessageBox.warning(dialog, "起動設定", str(exc))
-                return
-            self.settings.setValue("scrcpy_path", path)
-            self.settings.setValue("scrcpy_options", options.text())
-            self.settings.setValue("restart_official", restart.isChecked())
-            dialog.accept()
-        buttons.accepted.connect(save)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        return dialog.exec() == QDialog.DialogCode.Accepted
-
     def play(self):
         if self.runtime is not None or self.launcher is not None:
             return
-        exe = find_scrcpy(self.settings.value("scrcpy_path", "", type=str) or None)
-        if exe is None:
-            if not self.launch_settings():
-                return
-            exe = find_scrcpy(self.settings.value("scrcpy_path", "", type=str) or None)
-            if exe is None:
-                return
-        self.settings.setValue("scrcpy_path", exe)
-        options = self.settings.value("scrcpy_options", DEFAULT_OPTIONS, type=str)
-        try:
-            parse_options(options)
-        except ValueError as exc:
-            QMessageBox.warning(self, "起動設定", str(exc))
-            return
-        self.launcher = PlayLauncher(exe, options, lambda kind, value: self.launch_messages.put((kind, value)),
-                                     restart_official=self.settings.value("restart_official", False, type=bool))
-        self.launch_status.setText("一括起動: 準備中")
+        # Reuse the previously chosen scrcpy's bundled adb if available
+        # (avoids switching ADB versions); never run scrcpy itself.
+        previous = self.settings.value("scrcpy_path", "", type=str)
+        bundled = Path(previous).parent / ("adb.exe" if os.name == "nt" else "adb") if previous else None
+        adb = str(bundled) if bundled and bundled.is_file() else None
+        self.launcher = PlayLauncher(lambda kind, value: self.launch_messages.put((kind, value)), adb=adb)
+        self.launch_status.setText("受信: 準備中")
         self._controls()
         self.launcher.start()
 
@@ -263,7 +205,6 @@ class AnalysisWindow(QMainWindow):
         self.play_btn.setEnabled(available)
         self.start_btn.setEnabled(available)
         self.engine_btn.setEnabled(available)
-        self.launch_settings_btn.setEnabled(available)
         stopping = ((self.runtime is not None and self.runtime.stop_event.is_set())
                     or (self.launcher is not None and self.launcher.stop_event.is_set()))
         self.stop_btn.setEnabled(busy and not stopping and not self.closing)
@@ -323,7 +264,9 @@ class AnalysisWindow(QMainWindow):
                 self.launch_status.setText(value)
             elif kind == "ready":
                 if self.launcher and not self.launcher.stop_event.is_set() and not self.closing:
-                    if not self.start(adb=value[0], serial=value[1]):
+                    if self.start(adb=value[0], serial=value[1]):
+                        self.launcher.pc_ready.set()
+                    else:
                         self.launcher.stop()
             elif kind == "receive_available":
                 self._controls()

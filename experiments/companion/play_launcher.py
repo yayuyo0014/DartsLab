@@ -1,61 +1,22 @@
-"""Explicit one-click launch of scrcpy and the owned Android companion.
+"""Start and stop only DartsLab's analysis of an already running game.
 
-No shell scripts, no ADB permission changes, and no process-wide kill commands.
-The caller may still use the original receiver-only workflow.
+The official app and its scrcpy window are entirely user-owned. This module
+never launches, restarts, monitors or terminates either of them.
 """
 from __future__ import annotations
 
-import os
-import shlex
-import shutil
 import subprocess
 import threading
-from datetime import datetime
-from pathlib import Path
+import time
 
 from experiments.companion.header_frames import no_console
 from experiments.companion.receive_pixel import locate_adb
 
-OFFICIAL_APP = "com.dartslive.dlhome"
 PROBE_COMPONENT = "jp.dartslab.probe/.PcLaunchActivity"
 PC_START = "jp.dartslab.probe.PC_START"  # legacy; never send (v0.9 auto-starts BLE)
 PC_PREPARE = "jp.dartslab.probe.PC_PREPARE"
 PC_RECEIVE = "jp.dartslab.probe.PC_RECEIVE"
 PC_STOP = "jp.dartslab.probe.PC_STOP"
-DEFAULT_OPTIONS = "-f --max-fps=60 -b 25M --audio-codec=raw --audio-buffer=30 --audio-output-buffer=10 --window-x=2000 --new-display=1920x1080"
-_FIXED = {"-s", "--serial", "-d", "--select-usb", "-e", "--select-tcpip",
-          "--start-app", "--tcpip", "--otg", "--no-video", "--no-control"}
-
-
-def parse_options(value: str) -> list[str]:
-    """The target is fixed to the same USB device; never execute shell text."""
-    options = shlex.split(value, posix=True)
-    for option in options:
-        if (option.split("=", 1)[0] in _FIXED
-                or (option.startswith("-s") and not option.startswith("--"))
-                or any(option.startswith(flag) and not option.startswith("--")
-                       for flag in ("-d", "-e"))):
-            raise ValueError("接続先と公式アプリの指定はDartsLabが管理します。scrcpy設定から削除してください。")
-    # A virtual display keeps the official game separate from the Probe UI.
-    if not any(o == "--new-display" or o.startswith("--new-display=") for o in options):
-        options.append("--new-display=1920x1080")
-    return options
-
-
-def find_scrcpy(explicit: str | None = None) -> str | None:
-    if explicit:
-        path = Path(explicit).expanduser()
-        return str(path.resolve()) if path.is_file() else None
-    found = shutil.which("scrcpy")
-    if found:
-        return str(Path(found).resolve())
-    downloads = Path.home() / "Downloads"
-    candidates = [downloads / "scrcpy.exe", *downloads.glob("scrcpy-win64-*/scrcpy.exe")]
-    return next((str(p.resolve()) for p in sorted(candidates, reverse=True) if p.is_file()), None)
-
-
-def build_scrcpy_command(exe: str, serial: str, options: str):
-    return [exe, "--serial", serial, *parse_options(options), f"--start-app={OFFICIAL_APP}"]
 
 
 def _run(command, timeout=8, stdout_only=False):
@@ -82,17 +43,15 @@ def companion_command(adb: str, serial: str, action: str):
             "-a", action, "-n", PROBE_COMPONENT]
 
 
-class PlayLauncher:
-    """Worker lifetime owns only its scrcpy process and its companion request."""
 
-    def __init__(self, scrcpy: str, options: str, emit, *, restart_official=False,
-                 data_dir=Path("data/companion-probe")):
-        self.scrcpy = scrcpy
-        self.options = options
+class PlayLauncher:
+    """Explicit Play starts only the analysis; the game must be connected first."""
+
+    def __init__(self, emit, *, adb=None):
+        self.adb = adb
         self.emit = emit
-        self.restart_official = restart_official
-        self.data_dir = Path(data_dir)
         self.stop_event = threading.Event()
+        self.pc_ready = threading.Event()
         self.receive_ready = threading.Event()
         self.receive_requested = threading.Event()
         self.thread = threading.Thread(target=self._run, name="DartsLab-PlayLauncher", daemon=True)
@@ -106,8 +65,7 @@ class PlayLauncher:
         self.receive_requested.clear()
 
     def request_receive(self):
-        # Called only from the explicit PC button. One click sends at most
-        # one request; a failed connection is never retried automatically.
+        # Further attempts require an explicit retry click.
         if self.stop_event.is_set() or not self.receive_ready.is_set():
             return False
         self.receive_ready.clear()
@@ -122,97 +80,66 @@ class PlayLauncher:
         self.emit("status", text)
 
     def _run(self):
-        process = None
         attempted = False
+        prepared = False
         adb = serial = None
-        log_path = None
         cleanup_failed = False
         try:
-            self._status("一括起動: USB接続を確認中")
-            exe = find_scrcpy(self.scrcpy)
-            if exe is None:
-                raise RuntimeError("scrcpyの実行ファイルが見つかりません")
-            parse_options(self.options)
-            bundled = Path(exe).parent / ("adb.exe" if os.name == "nt" else "adb")
-            adb = locate_adb(str(bundled) if bundled.is_file() else None)
+            self._status("受信: USB接続を確認中")
+            adb = locate_adb(self.adb)
             serial = usb_serial(adb)
-            # No target actions after a stop request. Force-stop is a
-            # separately opted-in compatibility setting, never the default.
             if self.stop_event.is_set():
                 return
-            if self.restart_official:
-                _run([adb, "-s", serial, "shell", "am", "force-stop", OFFICIAL_APP])
-            if self.stop_event.is_set():
-                return
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            log_path = self.data_dir / f"scrcpy-{datetime.now():%Y%m%d-%H%M%S-%f}.log"
-            env = dict(os.environ)
-            env["ADB"] = adb
-            self._status("一括起動: scrcpyで公式アプリを起動中")
-            with log_path.open("xb") as log:
-                process = subprocess.Popen(build_scrcpy_command(exe, serial, self.options),
-                                           cwd=str(Path(exe).parent), env=env, stdout=log,
-                                           stderr=subprocess.STDOUT, **no_console())
-            if self.stop_event.wait(0.8):
-                return
-            if process.poll() is not None:
-                raise RuntimeError(f"scrcpyが終了しました (code {process.returncode})")
             self.emit("ready", (adb, serial))
+            # Wait for the GUI to start the PC receivers before opening the
+            # Android companion. No Android action on a failed PC startup.
+            deadline = time.monotonic() + 15
+            while not self.pc_ready.is_set():
+                if self.stop_event.wait(0.05):
+                    return
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("PC受信の準備が完了しませんでした")
             if self.stop_event.is_set():
                 return
-            try:
-                attempted = True
-                # A distinct action prevents even an older v0.9 APK
-                # from interpreting preparation as an automatic BLE start.
-                _run(companion_command(adb, serial, PC_PREPARE), timeout=15)
-                self._status("公式アプリがボードに接続してから「投球通知を受信開始」を押してください")
-            except (OSError, RuntimeError, subprocess.SubprocessError):
-                self._status("Pixelの準備に失敗。Probe v0.10を確認し、必要ならスマホで手動受信してください")
-            if not self.stop_event.is_set():
-                self.receive_ready.set()
-                self.emit("receive_available", None)
-            while not self.stop_event.wait(0.35):
-                if process.poll() is not None:
-                    self._status(f"scrcpyが終了しました（code {process.returncode}）")
+            # Pressing Play is the first explicit receive request, after the
+            # user has connected the official app. Android v0.10 checks the
+            # registered board's existing GATT connection and never waits
+            # for a later connection or starts BLE automatically on retry.
+            self.receive_requested.set()
+            while not self.stop_event.is_set():
+                if not self.receive_requested.wait(0.2):
+                    continue
+                self.receive_requested.clear()
+                if self.stop_event.is_set():
                     break
-                if self.receive_requested.is_set() and not self.stop_event.is_set():
-                    self.receive_requested.clear()
-                    try:
-                        _run(companion_command(adb, serial, PC_RECEIVE), timeout=15)
-                        self._status("投球通知の受信開始を要求しました（下の投球USBの状態を確認）")
-                    except (OSError, RuntimeError, subprocess.SubprocessError):
-                        self._status("投球通知の開始要求に失敗。Pixel v0.10またはスマホの受信開始を確認してください")
-                    finally:
-                        if not self.stop_event.is_set():
-                            self.receive_ready.set()
-                            self.emit("receive_available", None)
+                try:
+                    attempted = True
+                    if not prepared:
+                        _run(companion_command(adb, serial, PC_PREPARE), timeout=15)
+                        prepared = True
+                    if self.stop_event.is_set():
+                        break
+                    _run(companion_command(adb, serial, PC_RECEIVE), timeout=15)
+                    self._status("受信開始を要求しました。投球USB・画像転送の状態を確認してください")
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    self._status("受信開始要求に失敗。PixelのProbe v0.10とUSB接続を確認し、再試行してください")
+                finally:
+                    if not self.stop_event.is_set():
+                        self.receive_ready.set()
+                        self.emit("receive_available", None)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            self._status(f"一括起動失敗: {exc}" + (f" / ログ: {log_path}" if log_path else ""))
+            self._status(f"受信準備失敗: {exc}")
         finally:
             self.receive_ready.clear()
             self.receive_requested.clear()
-            # Even a timed-out Android start may have been delivered. STOP
-            # is idempotent and targets only auto-started Probe services.
+            # A timed-out start may have been delivered. Stop only services
+            # that the companion itself owns, not manually started services.
             if attempted:
                 try:
                     _run(companion_command(adb, serial, PC_STOP), timeout=8)
                 except (OSError, RuntimeError, subprocess.SubprocessError):
                     cleanup_failed = True
                     self._status("Pixelへの停止通知に失敗。スマホ側でPC連携・画像転送・投球通知を停止してください")
-            if process is not None and process.poll() is None:
-                try:
-                    process.terminate()
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    try:
-                        process.kill()
-                        process.wait(timeout=3)
-                    except (OSError, subprocess.TimeoutExpired):
-                        cleanup_failed = True
-                        self._status("scrcpyの停止を確認できません。ウィンドウを手動で閉じてください")
-                except OSError as exc:
-                    cleanup_failed = True
-                    self._status(f"scrcpy終了確認失敗: {exc}")
             if self.stop_event.is_set() and not cleanup_failed:
-                self._status("一括起動: 停止済み")
+                self._status("受信: 停止済み（公式アプリは操作していません）")
             self.emit("done", None)

@@ -1,160 +1,154 @@
 import subprocess
-import tempfile
 import unittest
-from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from experiments.companion.play_launcher import (
-    DEFAULT_OPTIONS, OFFICIAL_APP, PC_START, PC_PREPARE, PC_RECEIVE, PC_STOP, PROBE_COMPONENT,
-    PlayLauncher, build_scrcpy_command, companion_command, find_scrcpy, parse_options, usb_serial,
+    PC_START, PC_PREPARE, PC_RECEIVE, PC_STOP, PROBE_COMPONENT,
+    PlayLauncher, companion_command, usb_serial,
 )
 
+MODULE = "experiments.companion.play_launcher."
 
-class SettingsTests(unittest.TestCase):
-    def test_same_device_and_official_app_are_fixed(self):
-        cmd = build_scrcpy_command("C:/My Apps/scrcpy.exe", "PIXEL", DEFAULT_OPTIONS)
-        self.assertEqual(cmd[:3], ["C:/My Apps/scrcpy.exe", "--serial", "PIXEL"])
-        self.assertEqual(cmd[-1], f"--start-app={OFFICIAL_APP}")
-        self.assertIn("--new-display=1920x1080", cmd)
-        self.assertIn("--audio-codec=raw", cmd)
-        self.assertIn("--window-x=2000", cmd)
 
-    def test_target_options_are_rejected(self):
-        for option in ("--serial=other", "-s other", "-sother", "-d", "--select-usb",
-                       "-e", "--select-tcpip", "--start-app=other", "--tcpip=1.2.3.4",
-                       "--otg", "--no-video", '--window-title="unterminated'):
-            with self.subTest(option=option), self.assertRaises(ValueError):
-                parse_options(option)
-
-    def test_display_default_and_quoted_title(self):
-        self.assertEqual(parse_options('--window-title="My Darts"'),
-                         ["--window-title=My Darts", "--new-display=1920x1080"])
-        self.assertEqual(parse_options("--new-display=1280x720"), ["--new-display=1280x720"])
-
-    def test_find_explicit_file(self):
-        with tempfile.TemporaryDirectory() as d:
-            exe = Path(d)/"scrcpy.exe"
-            self.assertIsNone(find_scrcpy(str(exe)))
-            exe.touch()
-            self.assertEqual(find_scrcpy(str(exe)), str(exe.resolve()))
-
+class CommandTests(unittest.TestCase):
     def test_usb_serial_ignores_adb_startup_stderr(self):
-        with patch("experiments.companion.play_launcher.subprocess.run",
+        with patch(MODULE + "subprocess.run",
                    return_value=subprocess.CompletedProcess([], 0, "PIXEL123\n", "* daemon started\n")) as run:
             self.assertEqual(usb_serial("adb"), "PIXEL123")
             self.assertEqual(run.call_args.args[0], ["adb", "-d", "get-serialno"])
-        with patch("experiments.companion.play_launcher.subprocess.run",
-                   return_value=subprocess.CompletedProcess([], 0, "unknown\n", "")):
-            with self.assertRaises(RuntimeError):
-                usb_serial("adb")
 
-    def test_only_explicit_start_and_stop_to_own_activity(self):
-        cmd = companion_command("adb", "PIXEL", PC_PREPARE)
-        self.assertEqual(cmd[:4], ["adb", "-s", "PIXEL", "shell"])
-        self.assertEqual(cmd[-4:], ["-a", PC_PREPARE, "-n", PROBE_COMPONENT])
-        self.assertIn("--display", cmd)
-        with self.assertRaises(ValueError):
-            companion_command("adb", "PIXEL", "other")
-        with self.assertRaises(ValueError):
-            companion_command("adb", "PIXEL", PC_START)  # unsafe legacy automatic action
+    def test_invalid_serial_rejected(self):
+        for serial in ("", "unknown", "offline", "two devices"):
+            with self.subTest(serial=serial), patch(MODULE + "subprocess.run",
+                   return_value=subprocess.CompletedProcess([], 0, serial, "")):
+                with self.assertRaises(RuntimeError):
+                    usb_serial("adb")
+
+    def test_only_own_activity_and_new_actions(self):
+        for action in (PC_PREPARE, PC_RECEIVE, PC_STOP):
+            self.assertEqual(companion_command("adb", "PIXEL", action),
+                             ["adb", "-s", "PIXEL", "shell", "am", "start", "-W", "--display", "0",
+                              "-a", action, "-n", PROBE_COMPONENT])
+        for action in ("other", PC_START):
+            with self.assertRaises(ValueError):
+                companion_command("adb", "PIXEL", action)
 
 
 class LifecycleTests(unittest.TestCase):
-    def exercise(self, *, restart=False, start_error=False, preflight_error=False,
-                 stop_before_android=False, stop_error=False, manual_receive=False, receive_error=False):
+    def exercise(self, *, prepare_error=False, preflight_error=False,
+                 stop_before_android=False, stop_during_prepare=False, stop_error=False,
+                 retry=False, receive_error=False, wait_for_retry=False, adb_path=None):
         events, commands = [], []
-        launcher = None
+        attempts = 0
         def emit(kind, value):
+            nonlocal attempts
             events.append((kind, value))
-            if kind == "ready" and stop_before_android:
-                launcher.stop()
-            if kind == "receive_available":
-                if manual_receive and not any(PC_RECEIVE in c for c in commands):
-                    self.assertTrue(launcher.request_receive())
-                    self.assertFalse(launcher.request_receive())  # duplicate click while pending
-                else:
+            if kind == "ready":
+                if stop_before_android:
                     launcher.stop()
-        with tempfile.TemporaryDirectory() as d:
-            path = Path(d)/"scrcpy.exe"
-            path.touch()
-            launcher = PlayLauncher(str(path), DEFAULT_OPTIONS, emit, restart_official=restart,
-                                    data_dir=Path(d)/"data")
-            process = Mock()
-            process.poll.return_value = None
-            def adb_run(command, **kwargs):
-                commands.append(command)
-                if command[-1] == "get-serialno":
-                    if preflight_error:
-                        raise RuntimeError("device offline")
-                    return "PIXEL"
-                if PC_PREPARE in command and start_error:
+                else:
+                    launcher.pc_ready.set()
+            if kind == "receive_available":
+                attempts += 1
+                if retry and attempts == 1:
+                    self.assertTrue(launcher.request_receive())
+                    self.assertFalse(launcher.request_receive())
+                elif not wait_for_retry:
+                    launcher.stop()
+
+        launcher = PlayLauncher(emit, adb=adb_path)
+        def adb_run(command, **kwargs):
+            commands.append(command)
+            if command[-1] == "get-serialno":
+                if preflight_error:
+                    raise RuntimeError("device offline")
+                return "PIXEL"
+            if PC_PREPARE in command:
+                if stop_during_prepare:
+                    launcher.stop()
+                if prepare_error:
                     raise RuntimeError("Activity not found")
-                if PC_RECEIVE in command and receive_error:
-                    raise RuntimeError("Activity not found")
-                if PC_STOP in command and stop_error:
-                    raise RuntimeError("device disconnected")
-                return "OK"
-            with patch("experiments.companion.play_launcher.locate_adb", return_value="adb"), \
-                 patch("experiments.companion.play_launcher._run", side_effect=adb_run), \
-                 patch("experiments.companion.play_launcher.subprocess.Popen", return_value=process) as popen:
-                launcher._run()
-            if preflight_error:
-                popen.assert_not_called()
-                process.terminate.assert_not_called()
+            if PC_RECEIVE in command and receive_error:
+                raise RuntimeError("Activity not found")
+            if PC_STOP in command and stop_error:
+                raise RuntimeError("device disconnected")
+            return "OK"
+
+        with patch(MODULE + "locate_adb", return_value="adb") as locate, \
+             patch(MODULE + "_run", side_effect=adb_run), \
+             patch(MODULE + "subprocess.Popen") as popen:
+            if wait_for_retry:
+                launcher.start()
+                try:
+                    self.assertTrue(launcher.receive_ready.wait(2))
+                    # Wait through several worker loops without clicking.
+                    self.assertFalse(launcher.stop_event.wait(0.65))
+                    self.assertEqual(sum(PC_RECEIVE in c for c in commands), 1)
+                finally:
+                    launcher.stop()
+                    launcher.thread.join(2)
+                self.assertFalse(launcher.alive)
             else:
-                popen.assert_called_once()
-                self.assertEqual(popen.call_args.kwargs["env"]["ADB"], "adb")
-                self.assertEqual(popen.call_args.args[0][1:3], ["--serial", "PIXEL"])
-                self.assertEqual(popen.call_args.kwargs["cwd"], str(path.parent))
-                process.terminate.assert_called_once()
-                process.wait.assert_called_once()
-                self.assertEqual(len(list((Path(d)/"data").glob("scrcpy-*.log"))), 1)
-            self.assertEqual(events[-1], ("done", None))
+                launcher._run()
+            locate.assert_called_once_with(adb_path)
+            popen.assert_not_called()
+        self.assertEqual(events[-1], ("done", None))
+        # Every ADB action except discovery targets the same USB device
+        # and only the companion activity. No scrcpy/official-app command.
+        for command in commands:
+            if command[-1] != "get-serialno":
+                self.assertEqual(command[:3], ["adb", "-s", "PIXEL"])
+                self.assertEqual(command[-1], PROBE_COMPONENT)
+                self.assertNotIn(PC_START, command)
+                self.assertNotIn("force-stop", command)
         return events, commands
 
-    def test_start_stop_and_no_force_stop_by_default(self):
+    @staticmethod
+    def actions(commands):
+        return [c[-3] for c in commands if c[-1] == PROBE_COMPONENT]
+
+    def test_play_start_requests_prepare_and_receive_once_then_stops(self):
         events, commands = self.exercise()
         self.assertIn(("ready", ("adb", "PIXEL")), events)
-        self.assertTrue(any(PC_PREPARE in c for c in commands))
-        self.assertFalse(any(PC_START in c or PC_RECEIVE in c for c in commands))
-        self.assertTrue(any(PC_STOP in c for c in commands))
-        self.assertFalse(any("force-stop" in c for c in commands))
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_RECEIVE, PC_STOP])
+        self.assertTrue(any(k == "status" and "公式アプリは操作していません" in v for k,v in events))
 
-    def test_opt_in_official_restart(self):
-        _, commands = self.exercise(restart=True)
-        self.assertIn(["adb", "-s", "PIXEL", "shell", "am", "force-stop", OFFICIAL_APP], commands)
-        self.assertLess(next(i for i,c in enumerate(commands) if "force-stop" in c),
-                        next(i for i,c in enumerate(commands) if PC_PREPARE in c))
-
-    def test_manual_fallback_if_probe_activity_missing(self):
-        events, commands = self.exercise(start_error=True)
-        self.assertIn(("ready", ("adb", "PIXEL")), events)
-        self.assertTrue(any(k == "status" and "手動" in v for k,v in events))
-        self.assertTrue(any(PC_STOP in c for c in commands))
+    def test_prepare_failure_does_not_request_receive(self):
+        events, commands = self.exercise(prepare_error=True)
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_STOP])
+        self.assertTrue(any(k == "status" and "再試行" in v for k,v in events))
 
     def test_no_actions_when_usb_offline(self):
         events, commands = self.exercise(preflight_error=True)
         self.assertFalse(any(k == "ready" for k,v in events))
         self.assertEqual(len(commands), 1)
 
-    def test_stop_before_android_request(self):
+    def test_stop_before_pc_receivers_ready(self):
         _, commands = self.exercise(stop_before_android=True)
-        self.assertFalse(any(PC_START in c or PC_PREPARE in c or PC_RECEIVE in c or PC_STOP in c for c in commands))
+        self.assertEqual(self.actions(commands), [])
 
-    def test_receive_needs_explicit_click_and_sends_only_once(self):
-        events, commands = self.exercise(manual_receive=True)
-        self.assertTrue(any(PC_PREPARE in c for c in commands))
-        self.assertEqual(sum(PC_RECEIVE in c for c in commands), 1)
-        self.assertFalse(any(PC_START in c for c in commands))
-        self.assertTrue(any(k == "status" and "開始を要求" in v for k,v in events))
+    def test_stop_during_prepare_prevents_receive(self):
+        _, commands = self.exercise(stop_during_prepare=True)
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_STOP])
+
+    def test_explicit_retry_only_once(self):
+        _, commands = self.exercise(retry=True)
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_RECEIVE, PC_RECEIVE, PC_STOP])
+
+    def test_failed_prepare_can_be_retried_explicitly(self):
+        _, commands = self.exercise(prepare_error=True, retry=True)
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_PREPARE, PC_STOP])
 
     def test_failed_receive_is_not_automatically_retried(self):
-        events, commands = self.exercise(manual_receive=True, receive_error=True)
-        self.assertEqual(sum(PC_RECEIVE in c for c in commands), 1)
-        self.assertTrue(any(k == "status" and "開始要求に失敗" in v for k,v in events))
+        _, commands = self.exercise(receive_error=True, wait_for_retry=True)
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_RECEIVE, PC_STOP])
+
+    def test_successful_request_is_not_repeated(self):
+        _, commands = self.exercise(wait_for_retry=True)
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_RECEIVE, PC_STOP])
 
     def test_receive_not_allowed_before_prepare_or_after_stop(self):
-        launcher = PlayLauncher("fake", "", lambda *args: None)
+        launcher = PlayLauncher(lambda *args: None)
         self.assertFalse(launcher.request_receive())
         launcher.receive_ready.set()
         launcher.stop()
@@ -163,7 +157,11 @@ class LifecycleTests(unittest.TestCase):
     def test_stop_command_failure_warns(self):
         events, _ = self.exercise(stop_error=True)
         self.assertTrue(any(k == "status" and "スマホ側で" in v for k,v in events))
-        self.assertFalse(any(k == "status" and v == "一括起動: 停止済み" for k,v in events))
+        self.assertFalse(any(k == "status" and "停止済み" in v for k,v in events))
+
+    def test_explicit_adb_path_preserved(self):
+        _, commands = self.exercise(adb_path="C:/scrcpy/adb.exe")
+        self.assertEqual(self.actions(commands), [PC_PREPARE, PC_RECEIVE, PC_STOP])
 
 
 if __name__ == "__main__":
