@@ -1,7 +1,7 @@
 import unittest
 
 from experiments.companion.header_display import HeaderDisplay
-from experiments.companion.header_frames import GameHeader, HeaderStability, parse_header
+from experiments.companion.header_frames import BannerEvent, GameHeader, HeaderStability, parse_header
 
 
 class HeaderDisplayTests(unittest.TestCase):
@@ -119,6 +119,55 @@ class HeaderDisplayTests(unittest.TestCase):
         self.assertIsNone(self.display.view(3).header)
         self.observe(self.b, 4)
         self.assertEqual(self.display.view(4).header, self.b)
+
+    def test_banner_immediate_round_and_stale_header_guard(self):
+        previous=parse_header("701\n9/15 ROUND")
+        self.observe(previous,0)
+        self.observe(previous,1)
+        self.display.observe_banner(BannerEvent("round",10),100,2)
+        self.assertEqual(self.display.view(2).header,parse_header("701\n10/15 ROUND"))
+        self.assertIn("即時反映",self.display.view(2).status)
+        self.display.observe_banner(BannerEvent("round",10),100,2.5)
+        self.assertEqual(self.display.view(2.5).header.round,10)
+        self.observe(previous,3)
+        self.observe(previous,4)
+        self.assertEqual(self.display.view(4).header.round,10)
+        self.observe(parse_header("701\n10/15 ROUND"),5)
+        self.assertEqual(self.display.view(5).header.round,10)
+
+    def test_change_over_do_not_increment(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("change"),100,2)
+        self.assertEqual(self.display.view(2).header,self.a)
+        self.assertIn("画面: CHANGE",self.display.view(2).status)
+        self.display.observe_banner(BannerEvent("round_over"),120,3)
+        self.assertEqual(self.display.view(3).header,self.a)
+        self.assertIn("ROUND OVER",self.display.view(3).status)
+
+    def test_banner_jump_and_out_of_range(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("round",10),100,2)
+        self.assertEqual(self.display.view(2).header.round,1)
+        self.display.observe_banner(BannerEvent("round",10),100,2.5)
+        self.assertEqual(self.display.view(2.5).header.round,10)
+        self.display.observe_banner(BannerEvent("round",16),100,3)
+        self.assertEqual(self.display.view(3).header.round,10)
+        self.display.observe_banner(BannerEvent("round",1),100,4)
+        self.assertEqual(self.display.view(4).header.round,10)
+
+    def test_unknown_game_banner_does_not_invent_max_round(self):
+        self.display.observe_banner(BannerEvent("round",10),100,1)
+        self.assertIsNone(self.display.view(1).header)
+        self.assertIn("ROUND 10",self.display.view(1).status)
+
+    def test_menu_clears_banner_guard_for_next_game(self):
+        self.confirm()
+        self.display.observe_banner(BannerEvent("round",2),100,2)
+        menu=GameHeader(None,None,None,"menu_like")
+        self.observe(menu,3)
+        self.observe(menu,4)
+        self.observe(self.a,5)
+        self.assertEqual(self.display.view(5).header,self.a)
 
     def test_reset_clears_everything(self):
         self.confirm()

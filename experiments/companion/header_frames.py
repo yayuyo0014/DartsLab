@@ -16,7 +16,9 @@ from pathlib import Path
 
 DEVICE_CROP_PORT = 8766
 MAGIC = b"DLC1"
+MAGIC_V2 = b"DLC2"
 FRAME = struct.Struct(">Qqqiiiiii")
+FRAME_V2 = struct.Struct(">Qqqiiiiiiiii")
 MAX_PNG = 1_000_000
 _ROUND = re.compile(r"(?<!\d)([1-9]\d?)\s*/\s*([1-9]\d?)\s*\.?\s*ROUND\b")
 _GAMES = {"301": "301", "501": "501", "701": "701", "901": "901", "1101": "1101",
@@ -36,6 +38,9 @@ class HeaderFrame:
     crop_width: int
     crop_height: int
     png: bytes
+    banner_png: bytes | None = None
+    banner_width: int = 0
+    banner_height: int = 0
 
 
 def read_exact(sock: socket.socket, count: int) -> bytes:
@@ -48,13 +53,22 @@ def read_exact(sock: socket.socket, count: int) -> bytes:
     return bytes(buf)
 
 
+def _valid_png(png, width, height):
+    return (len(png) >= 33 and png[:8] == b"\x89PNG\r\n\x1a\n"
+            and png[12:16] == b"IHDR"
+            and struct.unpack(">II", png[16:24]) == (width, height))
+
+
 def read_header_frames(sock: socket.socket, on_heartbeat=None):
-    if read_exact(sock, 4) != MAGIC:
+    magic = read_exact(sock, 4)
+    if magic not in (MAGIC, MAGIC_V2):
         raise ValueError("画像転送プロトコルが一致しません")
+    framing = FRAME_V2 if magic == MAGIC_V2 else FRAME
     previous = 0
     while True:
-        header = FRAME.unpack(read_exact(sock, FRAME.size))
-        seq, epoch, tick, display, w, h, cw, ch, size = header
+        header = framing.unpack(read_exact(sock, framing.size))
+        seq, epoch, tick, display, w, h, cw, ch, size = header[:9]
+        bw, bh, banner_size = header[9:] if magic == MAGIC_V2 else (0, 0, 0)
         if size == 0:
             if any(header):
                 raise ValueError("不正なハートビート")
@@ -65,15 +79,19 @@ def read_header_frames(sock: socket.socket, on_heartbeat=None):
                 and display >= 0 and w > h > 0 and w * h <= 12_000_000
                 and 0 < cw <= min(w, 512) and 0 < ch <= min(h, 512)):
             raise ValueError("画像フレームヘッダーが不正です")
+        if not ((bw, bh, banner_size) == (0, 0, 0)
+                or (0 < banner_size <= MAX_PNG and 0 < bw <= min(w,512)
+                    and 0 < bh <= min(h,512))):
+            raise ValueError("演出画像ヘッダーが不正です")
         png = read_exact(sock, size)
-        # Reject unexpected encodings and sizes before giving bytes to OCR.
-        if (len(png) < 33 or png[:8] != b"\x89PNG\r\n\x1a\n"
-                or png[12:16] != b"IHDR"
-                or struct.unpack(">II", png[16:24]) != (cw, ch)):
+        if not _valid_png(png, cw, ch):
             raise ValueError("画像サイズまたはPNG形式が不正です")
+        banner = read_exact(sock, banner_size) if banner_size else None
+        if banner is not None and not _valid_png(banner, bw, bh):
+            raise ValueError("演出画像サイズまたはPNG形式が不正です")
         previous = seq
-        yield HeaderFrame(seq, epoch, tick, display, w, h, cw, ch, png)
-        del png
+        yield HeaderFrame(seq, epoch, tick, display, w, h, cw, ch, png, banner, bw, bh)
+        del png, banner
 
 
 @dataclass(frozen=True)
@@ -362,3 +380,44 @@ def recognize_png(png: bytes, engine: str) -> tuple[GameHeader, int]:
     else:
         reading = replace(reading, layout_hint=images.layout)
     return reading, round((time.monotonic() - start) * 1000)
+
+
+@dataclass(frozen=True)
+class BannerEvent:
+    kind: str
+    round: int | None = None
+
+    @property
+    def label(self):
+        return f"ROUND {self.round}" if self.kind == "round" else self.kind.upper().replace("_", " ")
+
+
+def parse_banner(text: str) -> BannerEvent | None:
+    # Only exact known transition phrases, never numbers inside arbitrary text.
+    if len(text) > 100:
+        return None
+    key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).upper())
+    if key == "CHANGE":
+        return BannerEvent("change")
+    if key == "ROUNDOVER":
+        return BannerEvent("round_over")
+    match = re.fullmatch(r"ROUND([1-9]\d?)", key)
+    return BannerEvent("round", int(match.group(1))) if match else None
+
+
+def recognize_banner(png: bytes, engine: str) -> tuple[BannerEvent | None, int]:
+    """Read a detected white transition strip as one line."""
+    start = time.monotonic()
+    event = parse_banner(_recognize_region(png, engine, 7))
+    return event, round((time.monotonic() - start) * 1000)
+
+
+def recognize_frame(frame: HeaderFrame, engine: str) -> tuple[GameHeader, BannerEvent | None, int]:
+    """Prefer a recognized transition banner to its blurred background header."""
+    banner_ms = 0
+    if frame.banner_png is not None:
+        banner, banner_ms = recognize_banner(frame.banner_png, engine)
+        if banner is not None:
+            return GameHeader(None, None, None, "banner"), banner, banner_ms
+    reading, elapsed = recognize_png(frame.png, engine)
+    return reading, None, elapsed + banner_ms

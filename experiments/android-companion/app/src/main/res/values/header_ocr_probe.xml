@@ -1,4 +1,4 @@
 <resources>
     <string name="header_ocr_probe_name">DartsLab PC画像転送テスト</string>
-    <string name="header_ocr_probe_description">手動開始から停止まで公式DARTSLIVE HOMEの左上を切り抜き、所有PCのUSB接続（ADBのローカル転送）へ送ります。PC未接続時は撮影しません。開始後は時間制限がないため使用後は停止してください。画像のファイル保存、外部サーバー送信、録画はしません。</string>
+    <string name="header_ocr_probe_description">手動開始から停止まで公式DARTSLIVE HOMEの左上と白い演出バー（ある時のみ）を切り抜き、所有PCのUSB接続（ADBのローカル転送）へ送ります。PC未接続時は撮影しません。開始後は時間制限がないため使用後は停止してください。画像のファイル保存、外部サーバー送信、録画はしません。</string>
 </resources>

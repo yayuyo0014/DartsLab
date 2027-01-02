@@ -31,8 +31,17 @@ public final class HeaderCropStreamTest {
                 check(in.readLong() == 2 && in.readLong() == 12345 && in.readLong() == 67890);
                 check(in.readInt() == 66 && in.readInt() == 1920 && in.readInt() == 1080);
                 check(in.readInt() == 404 && in.readInt() == 157 && in.readInt() == 3);
+                check(in.readInt() == 0 && in.readInt() == 0 && in.readInt() == 0);
                 check(Arrays.equals(in.readNBytes(3), new byte[] {1,2,3}));
-                check(Arrays.equals(in.readNBytes(48), new byte[48]));
+                check(Arrays.equals(in.readNBytes(60), new byte[60]));
+                check(stream.publish(new HeaderCropStream.Frame(3, 12345, 67890, 66,
+                        1920, 1080, 404, 157, new byte[] {1,2,3}, 512, 96, new byte[] {4,5})));
+                check(in.readLong() == 3 && in.readLong() == 12345 && in.readLong() == 67890);
+                check(in.readInt() == 66 && in.readInt() == 1920 && in.readInt() == 1080);
+                check(in.readInt() == 404 && in.readInt() == 157 && in.readInt() == 3);
+                check(in.readInt() == 512 && in.readInt() == 96 && in.readInt() == 2);
+                check(Arrays.equals(in.readNBytes(3), new byte[] {1,2,3}));
+                check(Arrays.equals(in.readNBytes(2), new byte[] {4,5}));
             }
             waitFor(() -> !stream.connected());
             check(!stream.publish(frame(3)));

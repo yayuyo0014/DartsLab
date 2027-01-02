@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from experiments.companion.header_frames import GameHeader
+from experiments.companion.header_frames import BannerEvent, GameHeader
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,7 @@ class HeaderDisplay:
     # These are display thresholds, NOT game/round transition rules.
     HOLD_SECONDS = 8.0
     CHANGE_SECONDS = 3.0
+    BANNER_GUARD_SECONDS = 4.0
 
     def __init__(self):
         self.reset()
@@ -72,6 +73,10 @@ class HeaderDisplay:
         self.change_at = None
         self.layout_hint = "unknown"
         self.menu_count = 0
+        self.last_banner = None
+        self.banner_at = None
+        self.banner_applied = False
+        self.round_guard = None
 
     def _expire(self, now):
         previous = self.mode.value
@@ -79,6 +84,7 @@ class HeaderDisplay:
         if previous is not None and self.mode.value is None:
             # Do not associate a stale round with an unknown/new mode.
             self.round.clear()
+            self.round_guard = None
         self.round.expire(now, self.HOLD_SECONDS)
 
     def observe(self, reading: GameHeader, confirmed: GameHeader | None,
@@ -96,6 +102,8 @@ class HeaderDisplay:
                 # Not a confirmed game-end event.
                 self.mode.clear()
                 self.round.clear()
+                self.round_guard = None
+                self.last_banner = None
             else:
                 self.mode.gap()
                 self.round.gap()
@@ -105,14 +113,56 @@ class HeaderDisplay:
         self.mode.observe(reading.mode, now)
         if prev_mode != self.mode.value:
             self.round.clear()
+            self.round_guard = None
+            self.last_banner = None
         round_value = ((reading.round, reading.max_round)
                        if reading.round is not None and reading.max_round is not None else None)
         if reading.mode == self.mode.value:
-            self.round.observe(round_value, now)
+            # Briefly reject a stale header showing the older round after
+            # an explicit central ROUND banner. A new game/menu clears this.
+            guard = self.round_guard
+            if (guard is not None and now < guard[3] and reading.mode == guard[0]
+                    and round_value is not None and round_value[1] == guard[2]
+                    and round_value[0] < guard[1]):
+                self.round.gap()
+            else:
+                self.round.observe(round_value, now)
         else:
             # Missing or conflicting title must not move the displayed
             # round of a previously recognized game.
             self.round.gap()
+
+    def observe_banner(self, event: BannerEvent, elapsed_ms: int, now: float):
+        self._expire(now)
+        repeated = (event == self.last_banner and self.banner_at is not None
+                    and now - self.banner_at <= self.CHANGE_SECONDS)
+        self.elapsed_ms, self.ocr_at = elapsed_ms, now
+        self.layout_hint = "banner"
+        self.menu_count = 0
+        self.mode.gap()
+        self.round.gap()
+        self.last_banner, self.banner_at = event, now
+        self.banner_applied = False
+
+        if event.kind == "round_over":
+            self.round_guard = None
+        if event.kind != "round" or self.mode.value is None or self.round.value is None:
+            return
+        current, maximum = self.round.value
+        number = event.round
+        if number is None or not (current <= number <= maximum):
+            return
+        # A one-round advance is immediate; a larger forward jump is
+        # accepted only after the same banner is seen twice.
+        if number > current + 1 and not repeated:
+            return
+        self.round.value = (number, maximum)
+        self.round.seen_at = now
+        self.round.latest = self.round.value
+        self.round.confirmed = self.round.confirmed if number == current else False
+        self.round.pending = None
+        self.round_guard = (self.mode.value, number, maximum, now + self.BANNER_GUARD_SECONDS)
+        self.banner_applied = True
 
     def interrupted(self):
         self.mode.gap()
@@ -121,6 +171,9 @@ class HeaderDisplay:
         self.ocr_at = None
         self.layout_hint = "unknown"
         self.menu_count = 0
+        self.round_guard = None
+        self.last_banner = None
+        self.banner_at = None
 
     def board_change(self, now: float):
         self.change_at = now
@@ -132,6 +185,8 @@ class HeaderDisplay:
         header = GameHeader(mode, *r) if mode is not None or r[0] is not None else None
         if self.ocr_at is None or now - self.ocr_at >= self.HOLD_SECONDS:
             status = "新しいOCR結果待ち（Pixelの画像転送状態を確認）"
+        elif self.layout_hint == "banner":
+            status = "演出中・ゲーム名を維持"
         elif self.layout_hint == "menu_like":
             status = "メニュー候補・ゲーム画面の認識待ち"
             if header is not None:
@@ -154,8 +209,13 @@ class HeaderDisplay:
             status = "ゲーム名・ラウンド候補（再確認中）"
         if self.elapsed_ms is not None and self.ocr_at is not None:
             profile = {"blue_header": "青帯/複数行OCR", "red_header": "赤帯/数字OCR",
-                       "menu_like": "メニュー候補", "unknown": "通常OCR"}.get(self.layout_hint, "通常OCR")
+                       "menu_like": "メニュー候補", "banner": "中央演出OCR", "unknown": "通常OCR"}.get(self.layout_hint, "通常OCR")
             status = f"PC OCR {self.elapsed_ms}ms　|　{profile}　|　{status}"
+        if (self.last_banner is not None and self.banner_at is not None
+                and now - self.banner_at < self.CHANGE_SECONDS):
+            status += f"　|　画面: {self.last_banner.label}"
+            if self.last_banner.kind == "round":
+                status += "（即時反映）" if self.banner_applied else "（確認待ち）"
         if self.change_at is not None and now - self.change_at < self.CHANGE_SECONDS:
             status += "　|　CHANGE通知（ボード）"
         return HeaderView(header, status)

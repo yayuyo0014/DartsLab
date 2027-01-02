@@ -85,7 +85,7 @@ public final class MainActivity extends Activity {
         export = button(root, "最新CSVを書き出す", this::exportLatest);
         TextView ocrHeading = text(root, "PC OCR用画像転送テスト", 18);
         ocrHeading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-        text(root, "公式ウィンドウの左上だけをUSB経由でPCに送ります。スマホでOCRせず、画像はファイル保存しません。PC未接続時は撮影しません。", 14);
+        text(root, "公式ウィンドウの左上と、白い演出バーがある場合だけ中央の文字部分をUSB経由でPCに送ります。スマホでOCRせず、画像はファイル保存しません。PC未接続時は撮影しません。", 14);
         button(root, "PC画像転送のユーザー補助設定を開く", () ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         text(root, "画像取得間隔（停止中に変更）", 14);
@@ -117,7 +117,7 @@ public final class MainActivity extends Activity {
             new android.app.AlertDialog.Builder(this)
                     .setTitle("PCへの切り抜き画像転送")
                     .setMessage("公式アプリのウィンドウを約" + HeaderOcrProbe.intervalLabel(pollMs)
-                            + "間隔で一時取得し、左上の小さな画像だけを所有PCへUSB転送します。"
+                            + "間隔で一時取得し、左上と白い演出バー（ある時のみ）の小さな画像を所有PCへUSB転送します。"
                             + "PC側でOCRし、画像は保存しません。時間制限はなく、手動停止または保護画面・連続失敗などで終了します。"
                             + "PC未接続時は撮影せず、停止していなければ再接続後に再開します。使用後は「PC画像転送を停止」を押してください。")
                     .setNegativeButton("キャンセル", null)

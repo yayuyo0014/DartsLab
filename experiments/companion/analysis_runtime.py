@@ -13,7 +13,7 @@ from pathlib import Path
 
 from app.core.events import EventKind
 from experiments.companion.header_frames import (
-    DEVICE_CROP_PORT, HeaderStability, check_tesseract, locate_tesseract, no_console, read_header_frames, recognize_png,
+    DEVICE_CROP_PORT, HeaderStability, check_tesseract, locate_tesseract, no_console, read_header_frames, recognize_frame,
 )
 from experiments.companion.receive_pixel import DEVICE_PORT, StreamHistory, locate_adb, read_connection
 
@@ -210,7 +210,8 @@ class AnalysisRuntime:
                             break
                         latest = time.monotonic()
                         cleared = False
-                        self._status("image", f"画像受信 {frame.crop_width}×{frame.crop_height} / #{frame.sequence}")
+                        self._status("image", f"画像受信 {frame.crop_width}×{frame.crop_height} / #{frame.sequence}"
+                                     + (" + 演出帯" if frame.banner_png is not None else ""))
                         self._drop_frame()
                         try:
                             self.frames.put_nowait((gen, frame))
@@ -239,7 +240,8 @@ class AnalysisRuntime:
             with self.paths["header"].open("x", encoding="utf-8-sig", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(["received_utc", "pixel_epoch_ms", "frame_sequence", "mode_candidate",
-                                 "round", "max_round", "confirmed_twice", "ocr_ms", "layout_hint"])
+                                 "round", "max_round", "confirmed_twice", "ocr_ms", "layout_hint",
+                                 "banner_kind", "banner_round"])
                 f.flush()
                 self.ocr_ready.set()
                 while not self.stop_event.is_set():
@@ -252,7 +254,7 @@ class AnalysisRuntime:
                         last_generation = generation
                     frame_epoch, frame_sequence = frame.epoch_ms, frame.sequence
                     try:
-                        reading, elapsed = recognize_png(frame.png, self.engine)
+                        reading, banner, elapsed = recognize_frame(frame, self.engine)
                     except (OSError, ValueError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
                         consecutive_errors += 1
                         self.stability.reset()
@@ -273,9 +275,13 @@ class AnalysisRuntime:
                         confirmed = self.stability.accept(reading)
                         writer.writerow([datetime.now(timezone.utc).isoformat(), frame_epoch,
                                          frame_sequence, reading.mode or "", reading.round or "",
-                                         reading.max_round or "", bool(confirmed), elapsed, reading.layout_hint])
+                                         reading.max_round or "", bool(confirmed), elapsed, reading.layout_hint,
+                                         banner.kind if banner else "", banner.round if banner and banner.round else ""])
                         f.flush()
-                        self.emit("header", (reading, confirmed, elapsed))
+                        if banner is not None:
+                            self.emit("banner", (banner, elapsed))
+                        else:
+                            self.emit("header", (reading, confirmed, elapsed))
         except (OSError, csv.Error) as exc:
             self._status("ocr", f"OCR結果保存失敗: {exc}")
             self.image_stop.set()

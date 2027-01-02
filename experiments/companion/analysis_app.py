@@ -209,6 +209,9 @@ class AnalysisWindow(QMainWindow):
             elif kind == "header":
                 reading, confirmed, elapsed = value
                 self.header_display.observe(reading, confirmed, elapsed, time.monotonic())
+            elif kind == "banner":
+                event, elapsed = value
+                self.header_display.observe_banner(event, elapsed, time.monotonic())
             elif kind == "header_clear":
                 self.header_display.interrupted()
             elif kind == "ble":

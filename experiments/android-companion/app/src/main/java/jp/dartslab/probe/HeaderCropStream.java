@@ -10,15 +10,26 @@ import java.net.Socket;
 
 /** Separate localhost-only, latest-frame channel. Slow OCR cannot block BLE or capture. */
 final class HeaderCropStream implements AutoCloseable {
-    static final int PORT = 8766, MAGIC = 0x444C4331, MAX_PNG = 1_000_000;
+    static final int PORT = 8766, MAGIC = 0x444C4332, MAX_PNG = 1_000_000;
     static final class Frame {
         final long sequence, epochMs, elapsedNs;
-        final int displayId, width, height, cropWidth, cropHeight;
-        final byte[] png;
+        final int displayId, width, height, cropWidth, cropHeight, bannerWidth, bannerHeight;
+        final byte[] png, bannerPng;
         Frame(long sequence, long epochMs, long elapsedNs, int displayId,
               int width, int height, int cropWidth, int cropHeight, byte[] png) {
+            this(sequence, epochMs, elapsedNs, displayId, width, height, cropWidth, cropHeight,
+                    png, 0, 0, null);
+        }
+        Frame(long sequence, long epochMs, long elapsedNs, int displayId,
+              int width, int height, int cropWidth, int cropHeight, byte[] png,
+              int bannerWidth, int bannerHeight, byte[] bannerPng) {
             if (sequence <= 0 || png == null || png.length == 0 || png.length > MAX_PNG) {
                 throw new IllegalArgumentException("invalid header frame");
+            }
+            if (bannerPng == null ? (bannerWidth != 0 || bannerHeight != 0)
+                    : (bannerPng.length == 0 || bannerPng.length > MAX_PNG
+                    || bannerWidth <= 0 || bannerWidth > 512 || bannerHeight <= 0 || bannerHeight > 512)) {
+                throw new IllegalArgumentException("invalid banner frame");
             }
             this.sequence = sequence;
             this.epochMs = epochMs;
@@ -29,6 +40,9 @@ final class HeaderCropStream implements AutoCloseable {
             this.cropWidth = cropWidth;
             this.cropHeight = cropHeight;
             this.png = png;
+            this.bannerWidth = bannerWidth;
+            this.bannerHeight = bannerHeight;
+            this.bannerPng = bannerPng;
         }
     }
 
@@ -110,8 +124,8 @@ final class HeaderCropStream implements AutoCloseable {
             }
             if (closed) return;
             if (frame == null) {
-                // Fixed 48-byte header, zero-length payload is a heartbeat.
-                out.write(new byte[48]);
+                // DLC2: fixed 60-byte header, all zero is a heartbeat.
+                out.write(new byte[60]);
             } else {
                 out.writeLong(frame.sequence);
                 out.writeLong(frame.epochMs);
@@ -122,7 +136,11 @@ final class HeaderCropStream implements AutoCloseable {
                 out.writeInt(frame.cropWidth);
                 out.writeInt(frame.cropHeight);
                 out.writeInt(frame.png.length);
+                out.writeInt(frame.bannerWidth);
+                out.writeInt(frame.bannerHeight);
+                out.writeInt(frame.bannerPng == null ? 0 : frame.bannerPng.length);
                 out.write(frame.png);
+                if (frame.bannerPng != null) out.write(frame.bannerPng);
             }
             out.flush();
         }

@@ -7,8 +7,8 @@ from unittest.mock import patch
 from app.core.events import EventKind, decode_notification
 from experiments.companion.analysis_runtime import Metrics
 from experiments.companion.header_frames import (
-    FRAME, MAGIC, HeaderImages, HeaderStability, classify_header_layout, header_regions, parse_header, parse_regions,
-    read_header_frames, recognize_png, split_header_png,
+    FRAME, MAGIC, FRAME_V2, MAGIC_V2, BannerEvent, HeaderFrame, HeaderImages, HeaderStability, classify_header_layout, header_regions, parse_header, parse_regions,
+    read_header_frames, recognize_png, split_header_png, parse_banner, recognize_banner, recognize_frame,
 )
 from experiments.companion.receive_pixel import Reading
 
@@ -36,6 +36,55 @@ class PcAnalysisTest(unittest.TestCase):
             self.assertEqual((f.sequence, f.display_id, f.width, f.crop_width), (1, 66, 1920, 4))
             self.assertEqual(f.png, png())
             self.assertEqual(seen, [True])
+
+    def test_v2_optional_banner_and_legacy_heartbeat(self):
+        a, b = socket.socketpair()
+        with a, b:
+            base, banner = png(4,3), png(12,4)
+            a.sendall(MAGIC_V2 + bytes(FRAME_V2.size)
+                      + FRAME_V2.pack(1,1000,2000,66,1920,1080,4,3,len(base),0,0,0) + base
+                      + FRAME_V2.pack(2,1001,2001,66,1920,1080,4,3,len(base),12,4,len(banner)) + base + banner)
+            beats = []
+            reader = read_header_frames(b, on_heartbeat=lambda: beats.append(1))
+            self.assertIsNone(next(reader).banner_png)
+            second = next(reader)
+            self.assertEqual((second.banner_width,second.banner_height,second.banner_png),(12,4,banner))
+            self.assertEqual(beats,[1])
+
+    def test_v2_invalid_banner_rejected(self):
+        for bw,bh,size,data in [(12,4,0,b""),(513,4,2,b""),(12,4,1_000_001,b""),(12,4,len(png()),png())]:
+            a,b=socket.socketpair()
+            with a,b:
+                base=png()
+                a.sendall(MAGIC_V2 + FRAME_V2.pack(1,1000,2000,66,1920,1080,4,3,len(base),bw,bh,size) + base + data)
+                with self.assertRaises(ValueError):
+                    next(read_header_frames(b))
+
+    def test_banner_text_strict(self):
+        for text,kind,n in [("CHANGE","change",None),("ROUND10","round",10),
+                            ("ROUND 1","round",1),("ROUND OVER","round_over",None)]:
+            self.assertEqual(parse_banner(text),BannerEvent(kind,n))
+        for text in ("", "10","TOTAL ROUND 10","ROUND0","ROUND101","ROUNDIO","CHANGE PLAYER","Round Change"):
+            self.assertIsNone(parse_banner(text))
+        with patch("experiments.companion.header_frames._recognize_region",return_value="ROUND10") as call:
+            reading,ms=recognize_banner(b"banner","engine")
+            self.assertEqual(reading,BannerEvent("round",10))
+            call.assert_called_once_with(b"banner","engine",7)
+
+    def test_banner_first_and_normal_fallback(self):
+        frame = HeaderFrame(1,1000,2000,66,1920,1080,4,3,b"head",b"banner",12,4)
+        with patch("experiments.companion.header_frames.recognize_banner",
+                   return_value=(BannerEvent("round",10),130)), \
+                patch("experiments.companion.header_frames.recognize_png") as ordinary:
+            reading,banner,ms=recognize_frame(frame,"engine")
+            self.assertEqual((banner,ms),(BannerEvent("round",10),130))
+            self.assertEqual(reading.layout_hint,"banner")
+            ordinary.assert_not_called()
+        with patch("experiments.companion.header_frames.recognize_banner",return_value=(None,150)), \
+                patch("experiments.companion.header_frames.recognize_png",
+                      return_value=(parse_header("701\n10/15 ROUND"),400)):
+            reading,banner,ms=recognize_frame(frame,"engine")
+            self.assertEqual((reading.round,banner,ms),(10,None,550))
 
     def test_malformed_png(self):
         a, b = socket.socketpair()

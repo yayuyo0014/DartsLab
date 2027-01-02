@@ -173,7 +173,7 @@ public final class HeaderOcrProbeService extends AccessibilityService {
 
     private void receiveScreenshot(HeaderOcrProbe.Session s, Target target, long began,
                                    Executor executor, ScreenshotResult screenshot) {
-        Bitmap hardware = null, software = null, crop = null;
+        Bitmap hardware = null, software = null, crop = null, banner = null;
         // The hardware buffer must be closed even if user has stopped while capture was in flight.
         try (HardwareBuffer buffer = screenshot.getHardwareBuffer()) {
             if (!active(s) || !s.stream.connected() || !stillTarget(target)) return;
@@ -198,6 +198,18 @@ public final class HeaderOcrProbeService extends AccessibilityService {
             crop = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
             new Canvas(crop).drawBitmap(software, new Rect(0, 0, cw, ch),
                     new Rect(0, 0, outW, outH), new Paint(Paint.FILTER_BITMAP_FLAG));
+            // Reuse the screenshot already held for the header. Only crop the center
+            // when the white transition bar's shape is present.
+            int bannerW = 0, bannerH = 0;
+            if (BannerProbe.looksLikeBanner(width, height, software::getPixel)) {
+                int left = BannerProbe.left(width), right = BannerProbe.right(width);
+                int top = BannerProbe.top(height), bottom = BannerProbe.bottom(height);
+                bannerW = Math.min(right - left, BannerProbe.MAX_WIDTH);
+                bannerH = Math.max(1, (int)Math.round((bottom-top) * (double)bannerW/(right-left)));
+                banner = Bitmap.createBitmap(bannerW, bannerH, Bitmap.Config.ARGB_8888);
+                new Canvas(banner).drawBitmap(software, new Rect(left, top, right, bottom),
+                        new Rect(0, 0, bannerW, bannerH), new Paint(Paint.FILTER_BITMAP_FLAG));
+            }
             software.recycle(); software = null;
             hardware.recycle(); hardware = null;
             if (!active(s) || !s.stream.connected()) return;
@@ -208,9 +220,20 @@ public final class HeaderOcrProbeService extends AccessibilityService {
                 s.failed("切り抜き画像が大きすぎます", false);
                 return;
             }
-            if (!active(s)) return;
+            byte[] bannerPng = null;
+            if (banner != null) {
+                // A failed optional crop never blocks the normal header.
+                ByteArrayOutputStream bannerBytes = new ByteArrayOutputStream();
+                if (banner.compress(Bitmap.CompressFormat.PNG, 100, bannerBytes)
+                        && bannerBytes.size() <= HeaderCropStream.MAX_PNG) {
+                    bannerPng = bannerBytes.toByteArray();
+                } else {
+                    bannerW = 0; bannerH = 0;
+                }
+            }
+            if (!active(s) || !s.stream.connected()) return;
             boolean queued = s.stream.publish(new HeaderCropStream.Frame(++sequence, epoch, tick,
-                    target.displayId, width, height, outW, outH, png));
+                    target.displayId, width, height, outW, outH, png, bannerW, bannerH, bannerPng));
             s.result(target.displayId, width, height, outW, outH,
                     SystemClock.elapsedRealtime() - began, queued);
         } catch (RuntimeException e) {
@@ -219,6 +242,7 @@ public final class HeaderOcrProbeService extends AccessibilityService {
             if (software != null) software.recycle();
             if (hardware != null) hardware.recycle();
             if (crop != null) crop.recycle();
+            if (banner != null) banner.recycle();
             busy.set(false);
         }
     }
