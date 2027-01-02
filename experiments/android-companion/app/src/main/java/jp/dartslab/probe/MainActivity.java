@@ -293,8 +293,8 @@ public final class MainActivity extends Activity {
         new android.app.AlertDialog.Builder(this)
                 .setTitle("PCからの一括起動を許可")
                 .setMessage("選択中の自分のDARTSLIVE HOME（" + address + "）を登録します。"
-                        + "\n\n今後、USBデバッグ許可済みのPCで「プレイ開始」を押したとき、"
-                        + "登録ボードの既存接続から投球通知を受信し、公式アプリの左上と必要な演出バーだけをPCへ転送できます。"
+                        + "\n\n今後、USBデバッグ許可済みのPCで「プレイ開始」を押すと公式アプリの左上と必要な演出バーだけをPCへ転送できます。\n"
+                        + "投球通知は公式アプリでボードに接続した後に「投球通知を受信開始」を押した時だけ登録ボードの既存接続から受信します。"
                         + "画像は保存せず、PC未接続時は撮影しません。ユーザー補助・Bluetooth権限は必要です。"
                         + "いつでもこの画面から取り消せます。")
                 .setNegativeButton("キャンセル", null)

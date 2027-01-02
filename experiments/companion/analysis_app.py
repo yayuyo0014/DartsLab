@@ -73,6 +73,10 @@ class AnalysisWindow(QMainWindow):
         self.play_btn = QPushButton("▶ プレイ開始")
         self.play_btn.setObjectName("primary")
         self.play_btn.clicked.connect(self.play)
+        self.receive_btn = QPushButton("投球通知を受信開始")
+        self.receive_btn.setEnabled(False)
+        self.receive_btn.setToolTip("公式DARTSLIVE HOMEでボードへの接続を確認してから押す")
+        self.receive_btn.clicked.connect(self.request_receive)
         self.start_btn = QPushButton("USB受信のみ")
         self.start_btn.clicked.connect(lambda: self.start())
         self.launch_settings_btn = QPushButton("起動設定")
@@ -85,7 +89,7 @@ class AnalysisWindow(QMainWindow):
         install_btn = QPushButton("Tesseractの導入")
         install_btn.clicked.connect(lambda: QDesktopServices.openUrl(
             QUrl("https://tesseract-ocr.github.io/tessdoc/Installation.html")))
-        for button in (self.play_btn, self.stop_btn, self.launch_settings_btn, self.start_btn, self.engine_btn, install_btn):
+        for button in (self.play_btn, self.receive_btn, self.stop_btn, self.launch_settings_btn, self.start_btn, self.engine_btn, install_btn):
             controls.addWidget(button)
         controls.addStretch()
         layout.addLayout(controls)
@@ -248,6 +252,11 @@ class AnalysisWindow(QMainWindow):
         self._controls()
         self.launcher.start()
 
+    def request_receive(self):
+        if self.launcher and self.launcher.request_receive():
+            self.launch_status.setText("投球通知の受信開始を要求中…")
+            self._controls()
+
     def _controls(self):
         busy = self.runtime is not None or self.launcher is not None
         available = not busy and not self.closing
@@ -258,6 +267,8 @@ class AnalysisWindow(QMainWindow):
         stopping = ((self.runtime is not None and self.runtime.stop_event.is_set())
                     or (self.launcher is not None and self.launcher.stop_event.is_set()))
         self.stop_btn.setEnabled(busy and not stopping and not self.closing)
+        self.receive_btn.setEnabled(self.launcher is not None and self.launcher.receive_ready.is_set()
+                                    and not stopping and not self.closing)
 
     def start(self, *, adb=None, serial=None):
         if self.runtime is not None:
@@ -314,6 +325,8 @@ class AnalysisWindow(QMainWindow):
                 if self.launcher and not self.launcher.stop_event.is_set() and not self.closing:
                     if not self.start(adb=value[0], serial=value[1]):
                         self.launcher.stop()
+            elif kind == "receive_available":
+                self._controls()
             elif kind == "done":
                 if self.runtime and not self.runtime.stop_event.is_set():
                     self.stop()

@@ -1,25 +1,24 @@
 package jp.dartslab.probe;
 
 public final class PcLaunchGateTest {
-    private static void expect(PcLaunchGate gate, long at, boolean connected, PcLaunchGate.Decision expected) {
-        if (gate.update(at, connected) != expected) throw new AssertionError("at " + at + ": " + expected);
+    private static int count;
+    private static void expect(String action, boolean approved, boolean permission, boolean connected,
+                               PcLaunchGate.Decision expected) {
+        count++;
+        if (PcLaunchGate.decide(action, approved, permission, connected) != expected)
+            throw new AssertionError(action + ": " + expected);
     }
     public static void main(String[] args) {
-        PcLaunchGate gate = new PcLaunchGate(100);
-        expect(gate, 100, false, PcLaunchGate.Decision.WAIT);
-        expect(gate, 500, true, PcLaunchGate.Decision.WAIT);
-        expect(gate, 2499, true, PcLaunchGate.Decision.WAIT);
-        expect(gate, 2500, true, PcLaunchGate.Decision.READY);
-        gate = new PcLaunchGate(100);
-        expect(gate, 500, true, PcLaunchGate.Decision.WAIT);
-        expect(gate, 1500, false, PcLaunchGate.Decision.WAIT);
-        expect(gate, 2000, true, PcLaunchGate.Decision.WAIT);
-        expect(gate, 3999, true, PcLaunchGate.Decision.WAIT);
-        expect(gate, 4000, true, PcLaunchGate.Decision.READY);
-        gate = new PcLaunchGate(100);
-        expect(gate, 120099, true, PcLaunchGate.Decision.WAIT);
-        expect(gate, 120100, true, PcLaunchGate.Decision.TIMEOUT);
-        expect(gate, 99, false, PcLaunchGate.Decision.TIMEOUT);
-        System.out.println("PcLaunchGateTest: 12 checks passed");
+        for (String action : new String[]{PcLaunchGate.PREPARE, PcLaunchGate.LEGACY_START,
+                PcLaunchGate.STOP, null, "unknown"}) {
+            for (boolean connected : new boolean[]{false, true}) {
+                expect(action, true, true, connected, PcLaunchGate.Decision.WAIT_FOR_USER);
+            }
+        }
+        expect(PcLaunchGate.RECEIVE, false, true, true, PcLaunchGate.Decision.NEED_APPROVAL);
+        expect(PcLaunchGate.RECEIVE, true, false, true, PcLaunchGate.Decision.NEED_PERMISSION);
+        expect(PcLaunchGate.RECEIVE, true, true, false, PcLaunchGate.Decision.NOT_CONNECTED);
+        expect(PcLaunchGate.RECEIVE, true, true, true, PcLaunchGate.Decision.READY);
+        System.out.println("PcLaunchGateTest: " + count + " checks passed");
     }
 }

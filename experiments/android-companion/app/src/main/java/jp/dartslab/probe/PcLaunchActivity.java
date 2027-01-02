@@ -24,16 +24,17 @@ import android.widget.TextView;
  * board selection are also required. Never changes Android permissions.
  */
 public final class PcLaunchActivity extends Activity {
-    static final String ACTION_START = "jp.dartslab.probe.PC_START";
-    static final String ACTION_STOP = "jp.dartslab.probe.PC_STOP";
+    static final String ACTION_PREPARE = PcLaunchGate.PREPARE;
+    static final String ACTION_RECEIVE = PcLaunchGate.RECEIVE;
+    static final String ACTION_STOP = PcLaunchGate.STOP;
     static final String PREFS = "pc_launch", ADDRESS = "approved_board";
     private static boolean ownedBle, ownedOcr;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView text;
-    private boolean waiting;
-    private boolean attempted;
+    private Button receive;
+    private boolean waiting, resumed;
+    private long manualRequestAt = -1;
     private long requestedAt;
-    private PcLaunchGate gate;
     private String address;
     private String ocrNote;
     private final Runnable check = this::checkBoard;
@@ -74,6 +75,10 @@ public final class PcLaunchActivity extends Activity {
         text.setTextSize(16);
         text.setPadding(0, pad, 0, pad);
         root.addView(text);
+        receive = new Button(this);
+        receive.setText("投球通知を受信開始");
+        receive.setOnClickListener(v -> requestReceive());
+        root.addView(receive);
         Button manual = new Button(this);
         manual.setText("Probeの設定・手動受信を開く");
         manual.setOnClickListener(v -> {
@@ -88,20 +93,35 @@ public final class PcLaunchActivity extends Activity {
         cancel.setOnClickListener(v -> finishRequest());
         root.addView(cancel);
         setContentView(root);
-        handle(getIntent());
+        // A recreated activity must not replay a previous receive click.
+        if (state != null && getIntent() != null && ACTION_RECEIVE.equals(getIntent().getAction())) {
+            handle(new Intent().setAction(ACTION_PREPARE));
+        } else {
+            handle(getIntent());
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         handle(intent);
-        if (waiting) ui.post(check);
     }
 
     @Override protected void onStart() {
         super.onStart();
         ui.removeCallbacks(check);
         if (waiting) ui.post(check);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        dispatchReceive();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
     }
 
     @Override protected void onStop() {
@@ -115,6 +135,7 @@ public final class PcLaunchActivity extends Activity {
     }
 
     private void finishRequest() {
+        manualRequestAt = -1;
         waiting = false;
         ui.removeCallbacks(check);
         stopOwned(this);
@@ -122,42 +143,59 @@ public final class PcLaunchActivity extends Activity {
     }
 
     private void handle(Intent intent) {
-        waiting = false;
-        ui.removeCallbacks(check);
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) { finishRequest(); return; }
-        if (!ACTION_START.equals(action)) { finish(); return; }
+        boolean prepare = ACTION_PREPARE.equals(action) || PcLaunchGate.LEGACY_START.equals(action);
+        if (!prepare && !ACTION_RECEIVE.equals(action)) { finish(); return; }
         address = prefs(this).getString(ADDRESS, "");
+        ocrNote = HeaderOcrProbeService.inspecting() ? "画像転送: 開始済み" : "画像転送: 未開始";
         if (address.isEmpty()) {
+            waiting = false;
+            receive.setEnabled(false);
             text.setText("初回設定が必要です。Probeを開き、公式アプリに接続した自分のボードを選んで「PC一括起動を許可」を押してください。");
             return;
         }
-        if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            text.setText("付近のデバイスの権限が必要です。Probeの設定から許可してください。");
+        if (prepare) {
+            manualRequestAt = -1;
+            // Only OCR can start here. In particular, no BLE lookup, service
+            // start, delayed polling, or pending receive request is created.
+            waiting = false;
+            ui.removeCallbacks(check);
+            receive.setEnabled(true);
+            if (!HeaderOcrProbeService.inspecting()) {
+                ocrNote = "画像転送: ユーザー補助を有効にしてください";
+                if (HeaderOcrProbeService.connected() && HeaderOcrProbeService.supported()) {
+                    int interval = HeaderOcrProbe.normalizePollMs(
+                            getSharedPreferences("ocr_transfer", MODE_PRIVATE).getInt("poll_ms", HeaderOcrProbe.DEFAULT_POLL_MS));
+                    try {
+                        GameTextProbeService.stopInspection();
+                        if (HeaderOcrProbeService.startInspection(interval)) {
+                            ownedOcr = true;
+                            ocrNote = "画像転送: PCの接続待ち";
+                        }
+                    } catch (RuntimeException e) {
+                        ocrNote = "画像転送: 開始失敗。Probeから手動で開始してください";
+                    }
+                }
+            }
+            show("公式アプリでボードに接続してから、投球通知を受信開始してください。自動でBluetooth接続は行いません。");
             return;
         }
-        gate = new PcLaunchGate(SystemClock.elapsedRealtime());
-        attempted = false;
-        waiting = true;
-        // Prior explicit opt-in covers this PC-triggered capture. Do not
-        // enable the accessibility service or change its settings ourselves.
-        ocrNote = "画像転送: ユーザー補助を有効にしてください";
-        if (HeaderOcrProbeService.inspecting()) {
-            ocrNote = "画像転送: 開始済み";
-        } else if (HeaderOcrProbeService.connected() && HeaderOcrProbeService.supported()) {
-            int interval = HeaderOcrProbe.normalizePollMs(
-                    getSharedPreferences("ocr_transfer", MODE_PRIVATE).getInt("poll_ms", HeaderOcrProbe.DEFAULT_POLL_MS));
-            try {
-                GameTextProbeService.stopInspection();
-                if (HeaderOcrProbeService.startInspection(interval)) {
-                    ownedOcr = true;
-                    ocrNote = "画像転送: PCの接続待ち";
-                }
-            } catch (RuntimeException e) {
-                ocrNote = "画像転送: 開始失敗。Probeから手動で開始してください";
-            }
+        // Consume the explicit ADB button action only when the activity is
+        // foreground, not after a later unlock/reconnect.
+        manualRequestAt = SystemClock.elapsedRealtime();
+        if (resumed) ui.post(this::dispatchReceive);
+    }
+
+    private void dispatchReceive() {
+        if (!resumed || manualRequestAt < 0 || isFinishing()) return;
+        long age = SystemClock.elapsedRealtime() - manualRequestAt;
+        manualRequestAt = -1;
+        if (age < 0 || age >= 3_000) {
+            show("受信開始要求の有効期限が切れました。もう一度受信開始を押してください。");
+            return;
         }
-        show("公式アプリで登録済みボードに接続してください（最長2分待機）");
+        requestReceive();
     }
 
     private void show(String status) { text.setText(status + "\n\n" + ocrNote); }
@@ -173,57 +211,85 @@ public final class PcLaunchActivity extends Activity {
         return false;
     }
 
+    /** Exactly one explicit action, with no retry if the board is not connected. */
+    private void requestReceive() {
+        if (waiting) {
+            show("投球通知の開始処理中です。");
+            return;
+        }
+        address = prefs(this).getString(ADDRESS, "");
+        boolean approved = !address.isEmpty();
+        boolean permission = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+        boolean linked = approved && permission && alreadyConnected();
+        PcLaunchGate.Decision decision = PcLaunchGate.decide(ACTION_RECEIVE, approved, permission, linked);
+        switch (decision) {
+            case NEED_APPROVAL:
+                show("先にProbeの設定で自分のボードを登録・許可してください。");
+                return;
+            case NEED_PERMISSION:
+                show("付近のデバイスの権限が必要です。Probeの設定を確認してください。");
+                return;
+            case NOT_CONNECTED:
+                show("登録済みボードが未接続です。公式アプリで接続してから、もう一度受信開始を押してください。");
+                return;
+            case READY:
+                break;
+            default:
+                return;
+        }
+        if (ProbeService.running) {
+            if (!address.equalsIgnoreCase(ProbeService.activeAddress)) {
+                show("別の機器の通知受信中です。Probeで停止してからやり直してください。");
+                return;
+            }
+            if (ProbeService.receiving) {
+                show("投球通知: 受信準備完了。");
+                return;
+            }
+        } else {
+            try {
+                startForegroundService(new Intent(this, ProbeService.class)
+                        .setAction(ProbeService.START).putExtra(ProbeService.EXTRA_ADDRESS, address));
+                ownedBle = true;
+            } catch (RuntimeException e) {
+                show("投球受信を開始できません: " + e.getClass().getSimpleName());
+                return;
+            }
+        }
+        waiting = true;
+        requestedAt = SystemClock.elapsedRealtime();
+        receive.setEnabled(false);
+        show("投球通知の受信を開始しています");
+        ui.removeCallbacks(check);
+        ui.postDelayed(check, 500);
+    }
+
+    /** Observe only an already requested service; never starts or retries BLE. */
     private void checkBoard() {
         if (!waiting || isFinishing()) return;
         if (!address.equals(prefs(this).getString(ADDRESS, ""))) {
             waiting = false;
             stopOwned(this);
+            receive.setEnabled(false);
             show("PC一括起動の許可が取り消されました");
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        if (ProbeService.running) {
-            if (!address.equalsIgnoreCase(ProbeService.activeAddress)) {
-                waiting = false;
-                show("別の機器の通知受信中です。Probeで受信を停止してからやり直してください。");
-                return;
-            }
-            if (ProbeService.receiving) {
-                waiting = false;
-                show("投球通知: 受信準備完了。PCでプレイしてください。");
-                return;
-            }
-            if (!attempted) { attempted = true; requestedAt = now; }
+        if (ProbeService.running && address.equalsIgnoreCase(ProbeService.activeAddress)
+                && ProbeService.receiving) {
+            waiting = false;
+            receive.setEnabled(true);
+            show("投球通知: 受信準備完了。PCでプレイしてください。");
+            return;
         }
-        if (attempted) {
-            if (now - requestedAt >= 25_000 || (!ProbeService.running && now - requestedAt >= 2_000)) {
-                waiting = false;
-                show("投球受信の準備に失敗しました: " + ProbeService.status);
-                return;
-            }
-            show("投球通知: " + ProbeService.status);
-        } else {
-            PcLaunchGate.Decision decision = gate.update(now, alreadyConnected());
-            if (decision == PcLaunchGate.Decision.TIMEOUT) {
-                waiting = false;
-                show("登録ボードの接続を確認できませんでした。公式アプリで接続してから再試行してください。");
-                return;
-            }
-            if (decision == PcLaunchGate.Decision.READY) {
-                try {
-                    startForegroundService(new Intent(this, ProbeService.class)
-                            .setAction(ProbeService.START).putExtra(ProbeService.EXTRA_ADDRESS, address));
-                    ownedBle = true;
-                    attempted = true;
-                    requestedAt = now;
-                    show("投球通知の受信を開始しています");
-                } catch (RuntimeException e) {
-                    waiting = false;
-                    show("投球受信を開始できません: " + e.getClass().getSimpleName());
-                    return;
-                }
-            }
+        if (now - requestedAt >= 25_000 || (!ProbeService.running && now - requestedAt >= 2_000)) {
+            waiting = false;
+            receive.setEnabled(true);
+            show("投球受信の準備に失敗しました: " + ProbeService.status + "。公式アプリの接続を確認して再試行してください。");
+            return;
         }
+        show("投球通知: " + ProbeService.status);
         ui.postDelayed(check, 500);
     }
 }

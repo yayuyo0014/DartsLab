@@ -18,7 +18,9 @@ from experiments.companion.receive_pixel import locate_adb
 
 OFFICIAL_APP = "com.dartslive.dlhome"
 PROBE_COMPONENT = "jp.dartslab.probe/.PcLaunchActivity"
-PC_START = "jp.dartslab.probe.PC_START"
+PC_START = "jp.dartslab.probe.PC_START"  # legacy; never send (v0.9 auto-starts BLE)
+PC_PREPARE = "jp.dartslab.probe.PC_PREPARE"
+PC_RECEIVE = "jp.dartslab.probe.PC_RECEIVE"
 PC_STOP = "jp.dartslab.probe.PC_STOP"
 DEFAULT_OPTIONS = "-f --max-fps=60 -b 25M --audio-codec=raw --audio-buffer=30 --audio-output-buffer=10 --window-x=2000 --new-display=1920x1080"
 _FIXED = {"-s", "--serial", "-d", "--select-usb", "-e", "--select-tcpip",
@@ -74,7 +76,7 @@ def usb_serial(adb: str):
 
 
 def companion_command(adb: str, serial: str, action: str):
-    if action not in (PC_START, PC_STOP):
+    if action not in (PC_PREPARE, PC_RECEIVE, PC_STOP):
         raise ValueError("不正なPC連携操作")
     return [adb, "-s", serial, "shell", "am", "start", "-W", "--display", "0",
             "-a", action, "-n", PROBE_COMPONENT]
@@ -91,6 +93,8 @@ class PlayLauncher:
         self.restart_official = restart_official
         self.data_dir = Path(data_dir)
         self.stop_event = threading.Event()
+        self.receive_ready = threading.Event()
+        self.receive_requested = threading.Event()
         self.thread = threading.Thread(target=self._run, name="DartsLab-PlayLauncher", daemon=True)
 
     def start(self):
@@ -98,6 +102,17 @@ class PlayLauncher:
 
     def stop(self):
         self.stop_event.set()
+        self.receive_ready.clear()
+        self.receive_requested.clear()
+
+    def request_receive(self):
+        # Called only from the explicit PC button. One click sends at most
+        # one request; a failed connection is never retried automatically.
+        if self.stop_event.is_set() or not self.receive_ready.is_set():
+            return False
+        self.receive_ready.clear()
+        self.receive_requested.set()
+        return True
 
     @property
     def alive(self):
@@ -147,17 +162,35 @@ class PlayLauncher:
                 return
             try:
                 attempted = True
-                _run(companion_command(adb, serial, PC_START), timeout=15)
-                self._status("一括起動: 公式アプリでボード接続 → 登録済みProbeが自動受信（初回のみPixelで許可）")
+                # A distinct action prevents even an older v0.9 APK
+                # from interpreting preparation as an automatic BLE start.
+                _run(companion_command(adb, serial, PC_PREPARE), timeout=15)
+                self._status("公式アプリがボードに接続してから「投球通知を受信開始」を押してください")
             except (OSError, RuntimeError, subprocess.SubprocessError):
-                self._status("Pixelの自動起動に失敗。Probe v0.9を確認し、手動で通知・画像受信を開始してください")
+                self._status("Pixelの準備に失敗。Probe v0.10を確認し、必要ならスマホで手動受信してください")
+            if not self.stop_event.is_set():
+                self.receive_ready.set()
+                self.emit("receive_available", None)
             while not self.stop_event.wait(0.35):
                 if process.poll() is not None:
                     self._status(f"scrcpyが終了しました（code {process.returncode}）")
                     break
+                if self.receive_requested.is_set() and not self.stop_event.is_set():
+                    self.receive_requested.clear()
+                    try:
+                        _run(companion_command(adb, serial, PC_RECEIVE), timeout=15)
+                        self._status("投球通知の受信開始を要求しました（下の投球USBの状態を確認）")
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        self._status("投球通知の開始要求に失敗。Pixel v0.10またはスマホの受信開始を確認してください")
+                    finally:
+                        if not self.stop_event.is_set():
+                            self.receive_ready.set()
+                            self.emit("receive_available", None)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             self._status(f"一括起動失敗: {exc}" + (f" / ログ: {log_path}" if log_path else ""))
         finally:
+            self.receive_ready.clear()
+            self.receive_requested.clear()
             # Even a timed-out Android start may have been delivered. STOP
             # is idempotent and targets only auto-started Probe services.
             if attempted:

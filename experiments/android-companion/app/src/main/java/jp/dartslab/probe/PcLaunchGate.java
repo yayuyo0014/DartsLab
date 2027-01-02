@@ -1,16 +1,18 @@
 package jp.dartslab.probe;
 
-/** No new board connections: wait for the saved board to be connected continuously. */
+/** The launch action can never arm or initiate a board connection. */
 final class PcLaunchGate {
-    static final long TIMEOUT_MS = 120_000, SETTLE_MS = 2_000;
-    enum Decision { WAIT, READY, TIMEOUT }
-    private final long started;
-    private long connectedSince = -1;
-    PcLaunchGate(long now) { started = now; }
-    Decision update(long now, boolean connected) {
-        if (now < started || now - started >= TIMEOUT_MS) return Decision.TIMEOUT;
-        if (!connected) { connectedSince = -1; return Decision.WAIT; }
-        if (connectedSince < 0 || now < connectedSince) connectedSince = now;
-        return now - connectedSince >= SETTLE_MS ? Decision.READY : Decision.WAIT;
+    static final String PREPARE = "jp.dartslab.probe.PC_PREPARE";
+    static final String LEGACY_START = "jp.dartslab.probe.PC_START";
+    static final String RECEIVE = "jp.dartslab.probe.PC_RECEIVE";
+    static final String STOP = "jp.dartslab.probe.PC_STOP";
+
+    enum Decision { WAIT_FOR_USER, NEED_APPROVAL, NEED_PERMISSION, NOT_CONNECTED, READY }
+
+    static Decision decide(String action, boolean approved, boolean permission, boolean connected) {
+        if (!RECEIVE.equals(action)) return Decision.WAIT_FOR_USER;
+        if (!approved) return Decision.NEED_APPROVAL;
+        if (!permission) return Decision.NEED_PERMISSION;
+        return connected ? Decision.READY : Decision.NOT_CONNECTED;
     }
 }
